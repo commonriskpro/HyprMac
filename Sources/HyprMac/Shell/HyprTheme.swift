@@ -1,4 +1,5 @@
 import Cocoa
+import CoreText
 
 extension NSColor {
     public static func parseColorString(_ raw: String) -> NSColor? {
@@ -293,11 +294,27 @@ public enum HyprFont {
     ]
 
     private static var cachedNerdFontDescriptors: [NSFontDescriptor]?
+    private static var didRegisterBundledNerdFont = false
+
+    private static func registerBundledNerdFont() {
+        guard !didRegisterBundledNerdFont else { return }
+        didRegisterBundledNerdFont = true
+
+        guard let fontURL = Bundle.main.url(
+            forResource: "SymbolsNerdFontMono-Regular",
+            withExtension: "ttf"
+        ) else {
+            return
+        }
+
+        CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+    }
 
     public static func nerdFontDescriptors() -> [NSFontDescriptor] {
         if let cached = cachedNerdFontDescriptors {
             return cached
         }
+        registerBundledNerdFont()
         var descriptors: [NSFontDescriptor] = []
         for name in candidateNerdFonts {
             if let font = NSFont(name: name, size: 12) {

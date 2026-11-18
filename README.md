@@ -243,6 +243,8 @@ xcrun notarytool store-credentials hyprmac-notary \
 ### 🪟 Fibonacci / Dwindle Tiling
 Windows automatically tile in organic binary-tree spirals according to aspect ratio, born 100% frameless, square, and shadowless directly from `WindowServer`. Supports directional focus (`Alt + H/J/K/L`), window swaps (`Alt + Shift + H/J/K/L`), fullscreen toggle (`Alt + F`), floating toggle (`Alt + V`), split ratio adjustments, and smooth mouse drag-and-drop.
 
+When no `hyprland.conf` is present, HyprMac registers a default desktop profile with `Alt + 1..9` workspace switching, `Alt + Shift + 1..9` window moves, directional focus, window swapping, fullscreen, floating, and last-workspace switching. `Symbols Nerd Font Mono` is bundled with the app so bar glyphs render without a separate font installation.
+
 <p align="center">
   <img src="assets/showcase/01_dwindle_tiling.png" alt="Dwindle Tiling on macOS" width="850"/>
 </p>

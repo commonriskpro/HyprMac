@@ -21,6 +21,20 @@ final class ConfigParserTests: XCTestCase {
         XCTAssertTrue(config.variables.isEmpty)
     }
 
+    func testDefaultDesktopRegistersWorkspaceBindings() {
+        let config = HyprConfig.defaultDesktop
+        XCTAssertEqual(config.bindings.count, 29)
+        XCTAssertTrue(config.bindings.contains(
+            HyprBinding(mod: "ALT", key: "1", dispatcher: "workspace", args: "1")
+        ))
+        XCTAssertTrue(config.bindings.contains(
+            HyprBinding(mod: "ALT SHIFT", key: "3", dispatcher: "movetoworkspace", args: "3")
+        ))
+        XCTAssertTrue(config.bindings.contains(
+            HyprBinding(mod: "ALT", key: "L", dispatcher: "movefocus", args: "right")
+        ))
+    }
+
     func testParseEmptyString() {
         let config = ConfigParser.parse(text: "")
         XCTAssertEqual(config.gapsIn, 5.0)

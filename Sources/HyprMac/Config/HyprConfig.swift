@@ -529,6 +529,42 @@ public struct HyprConfig: Equatable, Sendable, CustomStringConvertible {
     /// Default HyprMac configuration matching standard Hyprland defaults.
     public static let `default` = HyprConfig()
 
+    /// Default desktop profile used when no `hyprland.conf` exists.
+    public static var defaultDesktop: HyprConfig {
+        var config = HyprConfig()
+        var bindings: [HyprBinding] = []
+
+        for workspace in 1...9 {
+            bindings.append(
+                HyprBinding(
+                    mod: "ALT",
+                    key: String(workspace),
+                    dispatcher: "workspace",
+                    args: String(workspace)
+                )
+            )
+            bindings.append(
+                HyprBinding(
+                    mod: "ALT SHIFT",
+                    key: String(workspace),
+                    dispatcher: "movetoworkspace",
+                    args: String(workspace)
+                )
+            )
+        }
+
+        for (key, direction) in [("H", "left"), ("J", "down"), ("K", "up"), ("L", "right")] {
+            bindings.append(HyprBinding(mod: "ALT", key: key, dispatcher: "movefocus", args: direction))
+            bindings.append(HyprBinding(mod: "ALT SHIFT", key: key, dispatcher: "swapwindow", args: direction))
+        }
+
+        bindings.append(HyprBinding(mod: "ALT", key: "V", dispatcher: "togglefloating"))
+        bindings.append(HyprBinding(mod: "ALT", key: "F", dispatcher: "fullscreen"))
+        bindings.append(HyprBinding(mod: "ALT", key: "TAB", dispatcher: "switch_to_last_workspace"))
+        config.bindings = bindings
+        return config
+    }
+
     /// Retrieve a variable value, accepting names with or without the leading `$` prefix.
     public func variable(_ name: String) -> String? {
         let withDollar = name.hasPrefix("$") ? name : "$" + name

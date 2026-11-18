@@ -128,10 +128,13 @@ test-ipc:
 app: client
 	swift build -c release
 	@mkdir -p /Applications/HyprMac.app/Contents/MacOS
+	@mkdir -p /Applications/HyprMac.app/Contents/Resources
 	rm -f /Applications/HyprMac.app/Contents/MacOS/HyprMac
 	rm -f /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
 	@cp .build/release/HyprMac /Applications/HyprMac.app/Contents/MacOS/HyprMac
 	@cp $(BUILD_DIR)/libhyprclient.dylib /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
+	@cp assets/fonts/SymbolsNerdFontMono-Regular.ttf /Applications/HyprMac.app/Contents/Resources/
+	@cp assets/fonts/LICENSE /Applications/HyprMac.app/Contents/Resources/LICENSE-SymbolsNerdFont
 	codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
 	codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app/Contents/MacOS/HyprMac
 	codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app

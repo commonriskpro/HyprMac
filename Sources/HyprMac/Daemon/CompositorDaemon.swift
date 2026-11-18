@@ -156,8 +156,8 @@ public final class CompositorDaemon {
             print("[HyprMac] Found local dotfile: \(Self.defaultHyprConf)")
             self.config = ConfigParser.parseFile(atPath: Self.defaultHyprConf)
         } else {
-            print("[HyprMac] No custom config found. Running with default Hyprland profile.")
-            self.config = HyprConfig()
+            print("[HyprMac] No custom config found. Running with default desktop profile.")
+            self.config = HyprConfig.defaultDesktop
         }
 
         self.dwindleEngine = DwindleEngine(gapsIn: self.config.gapsIn, gapsOut: self.config.gapsOut)
