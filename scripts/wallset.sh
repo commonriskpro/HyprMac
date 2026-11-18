@@ -29,19 +29,39 @@ fi
 
 echo "==> Processing theme extraction for wallpaper: $ABS_PATH"
 
-echo "==> Running pywal16 (wal -i \"$ABS_PATH\" -q)..."
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
-WAL_BIN="$(command -v wal || true)"
-if [[ -z "$WAL_BIN" && -x "$HOME/.local/bin/wal" ]]; then
-    WAL_BIN="$HOME/.local/bin/wal"
-fi
+echo "==> Running pywal16 for wallpaper: $ABS_PATH"
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-if [[ -z "$WAL_BIN" ]]; then
-    echo "Error: pywal16 (wal) executable not found in PATH or ~/.local/bin" >&2
-    exit 1
+BUNDLED_PYWAL_ROOT="$SCRIPT_DIR/python"
+if [[ -d "$BUNDLED_PYWAL_ROOT/pywal" ]]; then
+    mkdir -p "$HOME/.config/wal/templates"
+    cp -f "$BUNDLED_PYWAL_ROOT"/hyprmac-templates/* "$HOME/.config/wal/templates/"
+    export PYTHONPATH="$BUNDLED_PYWAL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+    PYTHON_BIN="$(command -v python3 || true)"
+    if [[ -z "$PYTHON_BIN" && -x /usr/bin/python3 ]]; then
+        PYTHON_BIN=/usr/bin/python3
+    fi
+    if [[ -z "$PYTHON_BIN" ]]; then
+        echo "Error: python3 executable not found" >&2
+        exit 1
+    fi
+    "$PYTHON_BIN" -m pywal \
+        -i "$ABS_PATH" \
+        -n \
+        --cols16 darken \
+        --backend hyprmac_sips \
+        -q
+else
+    WAL_BIN="$(command -v wal || true)"
+    if [[ -z "$WAL_BIN" && -x "$HOME/.local/bin/wal" ]]; then
+        WAL_BIN="$HOME/.local/bin/wal"
+    fi
+    if [[ -z "$WAL_BIN" ]]; then
+        echo "Error: bundled pywal16 and external wal executable were not found" >&2
+        exit 1
+    fi
+    "$WAL_BIN" -i "$ABS_PATH" -n --cols16 darken -q
 fi
-
-"$WAL_BIN" -i "$ABS_PATH" -n --cols16 darken --backend wal -q
 
 echo "==> Exporting pywal16 generated configs..."
 WAL_CACHE="$HOME/.cache/wal"

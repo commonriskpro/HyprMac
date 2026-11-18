@@ -34,6 +34,7 @@ VERSION ?= 0.24.2
 PKG_IDENTIFIER ?= com.hyprmac.pkg
 PKG_PATH ?= dist/HyprMac-$(VERSION).pkg
 NOTARY_PROFILE ?= hyprmac-notary
+WALLPAPERS_SOURCE ?= $(HOME)/Downloads/backup-extraido/wallpapers/Wallpapers/MaximRichter
 
 install: install-daemon install-agent
 
@@ -72,14 +73,23 @@ pkg: sign
 	@mkdir -p dist/pkgroot/usr/local/bin
 	@mkdir -p dist/pkgroot/usr/local/lib
 	@mkdir -p dist/pkgroot/usr/local/share/hyprmac
+	@mkdir -p dist/pkgroot/usr/local/share/hyprmac/defaults
 	@mkdir -p dist/pkgscripts
 	@cp -R /Applications/HyprMac.app dist/pkgroot/Applications/HyprMac.app
+	@if [ -d "$(WALLPAPERS_SOURCE)" ]; then \
+		echo "Bundling wallpapers from $(WALLPAPERS_SOURCE)"; \
+		mkdir -p dist/pkgroot/Applications/HyprMac.app/Contents/Resources/Wallpapers; \
+		cp -R "$(WALLPAPERS_SOURCE)"/. dist/pkgroot/Applications/HyprMac.app/Contents/Resources/Wallpapers/; \
+	else \
+		echo "Warning: wallpaper source not found at $(WALLPAPERS_SOURCE); continuing without bundled wallpapers."; \
+	fi
 	@cp $(BUILD_DIR)/hypr-inject dist/pkgroot/usr/local/bin/hypr-inject
 	@cp $(BUILD_DIR)/libhyprserver.dylib dist/pkgroot/usr/local/lib/libhyprserver.dylib
 	@cp $(BUILD_DIR)/libhyprclient.dylib dist/pkgroot/usr/local/lib/libhyprclient.dylib
 	@cp native/injector/com.hyprmac.inject.plist dist/pkgroot/Library/LaunchDaemons/com.hyprmac.inject.plist
 	@cp native/agent/com.hyprmac.agent.plist dist/pkgroot/usr/local/share/hyprmac/com.hyprmac.agent.plist
 	@cp uninstall.sh dist/pkgroot/usr/local/share/hyprmac/uninstall.sh
+	@cp packaging/defaults/* dist/pkgroot/usr/local/share/hyprmac/defaults/
 	@cp packaging/scripts/preinstall packaging/scripts/postinstall dist/pkgscripts/
 	@chmod +x dist/pkgscripts/preinstall dist/pkgscripts/postinstall dist/pkgroot/usr/local/share/hyprmac/uninstall.sh
 	@ln -sf /Applications/HyprMac.app/Contents/MacOS/HyprMac dist/pkgroot/usr/local/bin/hyprmac
@@ -129,12 +139,20 @@ app: client
 	swift build -c release
 	@mkdir -p /Applications/HyprMac.app/Contents/MacOS
 	@mkdir -p /Applications/HyprMac.app/Contents/Resources
+	@mkdir -p /Applications/HyprMac.app/Contents/Resources/scripts
 	rm -f /Applications/HyprMac.app/Contents/MacOS/HyprMac
 	rm -f /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
 	@cp .build/release/HyprMac /Applications/HyprMac.app/Contents/MacOS/HyprMac
 	@cp $(BUILD_DIR)/libhyprclient.dylib /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
 	@cp assets/fonts/SymbolsNerdFontMono-Regular.ttf /Applications/HyprMac.app/Contents/Resources/
 	@cp assets/fonts/LICENSE /Applications/HyprMac.app/Contents/Resources/LICENSE-SymbolsNerdFont
+	@rm -rf /Applications/HyprMac.app/Contents/Resources/scripts/python
+	@mkdir -p /Applications/HyprMac.app/Contents/Resources/scripts/python
+	@cp -R vendor/pywal16/pywal /Applications/HyprMac.app/Contents/Resources/scripts/python/
+	@cp -R vendor/pywal16/hyprmac-templates /Applications/HyprMac.app/Contents/Resources/scripts/python/
+	@cp vendor/pywal16/pywal16-3.8.10.dist-info/licenses/LICENSE.md /Applications/HyprMac.app/Contents/Resources/scripts/python/LICENSE-pywal16.md
+	@cp scripts/wallset.sh scripts/extract_accents.py /Applications/HyprMac.app/Contents/Resources/scripts/
+	@chmod +x /Applications/HyprMac.app/Contents/Resources/scripts/wallset.sh /Applications/HyprMac.app/Contents/Resources/scripts/extract_accents.py
 	codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
 	codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app/Contents/MacOS/HyprMac
 	codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app

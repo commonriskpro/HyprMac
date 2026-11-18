@@ -44,13 +44,20 @@ public final class WallpaperScanner: @unchecked Sendable {
 
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
-        let directories: [String] = [
-            (home as NSString).appendingPathComponent("Pictures/Wallpapers"),
-            (home as NSString).appendingPathComponent("Pictures"),
-            (home as NSString).appendingPathComponent(".config/hypr/wallpapers"),
-            (home as NSString).appendingPathComponent("Downloads/wallpapers"),
-            FileManager.default.currentDirectoryPath + "/assets/showcase"
+        var directories: [(path: String, rootName: String, maxDepth: Int)] = [
+            ((home as NSString).appendingPathComponent("Pictures/Wallpapers"), "Wallpapers", 4),
+            ((home as NSString).appendingPathComponent("Pictures"), "Pictures", 1),
+            ((home as NSString).appendingPathComponent(".config/hypr/wallpapers"), "wallpapers", 4),
+            ((home as NSString).appendingPathComponent("Downloads/wallpapers"), "wallpapers", 4),
+            (FileManager.default.currentDirectoryPath + "/assets/showcase", "showcase", 1)
         ]
+
+        if let bundledWallpapers = Bundle.main.resourceURL?
+            .appendingPathComponent("Wallpapers")
+            .path,
+           fm.fileExists(atPath: bundledWallpapers) {
+            directories.append((bundledWallpapers, "", 4))
+        }
 
         let allowedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
         var items: [WallpaperItem] = []
@@ -85,10 +92,8 @@ public final class WallpaperScanner: @unchecked Sendable {
             }
         }
 
-        for baseDir in directories {
-            let catName = (baseDir as NSString).lastPathComponent
-            let depth = (catName == "Pictures") ? 1 : 4
-            scanDir(baseDir, rootName: catName, maxDepth: depth)
+        for directory in directories {
+            scanDir(directory.path, rootName: directory.rootName, maxDepth: directory.maxDepth)
         }
 
         items.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }

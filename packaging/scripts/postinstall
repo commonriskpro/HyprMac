@@ -12,11 +12,32 @@ CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER")"
 CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory | /usr/bin/awk '{print $2}')"
 USER_AGENT_DIR="${CONSOLE_HOME}/Library/LaunchAgents"
 USER_AGENT_PLIST="${USER_AGENT_DIR}/com.hyprmac.agent.plist"
+USER_HYPR_DIR="${CONSOLE_HOME}/.config/hypr"
+USER_HYPRMAC_DIR="${CONSOLE_HOME}/.config/hyprmac"
 
 /bin/mkdir -p "$USER_AGENT_DIR"
+/bin/mkdir -p "$USER_HYPR_DIR" "$USER_HYPRMAC_DIR"
 /usr/bin/install -m 644 -o "$CONSOLE_USER" -g staff \
     /usr/local/share/hyprmac/com.hyprmac.agent.plist \
     "$USER_AGENT_PLIST"
+
+if [[ ! -f "${USER_HYPR_DIR}/hyprland.conf" ]]; then
+    /usr/bin/install -m 644 -o "$CONSOLE_USER" -g staff \
+        /usr/local/share/hyprmac/defaults/hyprland.conf \
+        "${USER_HYPR_DIR}/hyprland.conf"
+fi
+
+if [[ ! -f "${USER_HYPR_DIR}/colors.conf" ]]; then
+    /usr/bin/install -m 644 -o "$CONSOLE_USER" -g staff \
+        /usr/local/share/hyprmac/defaults/colors.conf \
+        "${USER_HYPR_DIR}/colors.conf"
+fi
+
+if [[ ! -f "${USER_HYPRMAC_DIR}/colors.json" ]]; then
+    /usr/bin/install -m 644 -o "$CONSOLE_USER" -g staff \
+        /usr/local/share/hyprmac/defaults/hyprmac-colors.json \
+        "${USER_HYPRMAC_DIR}/colors.json"
+fi
 
 /bin/rm -f "${USER_AGENT_DIR}/com.hyprmac.daemon.plist"
 /bin/launchctl bootout "gui/${CONSOLE_UID}/com.hyprmac.daemon" 2>/dev/null || true

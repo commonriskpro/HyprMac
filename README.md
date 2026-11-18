@@ -221,11 +221,14 @@ make package
 # 4. Create a single end-user installer package
 make pkg
 
+# Optional: override the wallpaper collection bundled with the package
+make pkg WALLPAPERS_SOURCE="$HOME/Pictures/Wallpapers"
+
 # 5. Notarize after storing notarytool credentials
 make notarize NOTARY_PROFILE=hyprmac-notary
 ```
 
-`make pkg` produces `dist/HyprMac-<version>.pkg`, containing the app, native hooks, root LaunchDaemon, and user LaunchAgent payload. It automatically signs the app and package when valid Developer ID Application and Developer ID Installer identities are present.
+`make pkg` produces `dist/HyprMac-<version>.pkg`, containing the app, native hooks, root LaunchDaemon, user LaunchAgent payload, default HyprMac configuration, bundled pywal16 templates/backend, and the wallpaper collection from `WALLPAPERS_SOURCE`. It automatically signs the app and package when valid Developer ID Application and Developer ID Installer identities are present.
 
 Before notarizing, create a reusable `notarytool` credential profile:
 
