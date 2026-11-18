@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+
+if [[ -z "$CONSOLE_USER" || "$CONSOLE_USER" == "root" ]]; then
+    echo "HyprMac: no logged-in desktop user found; the LaunchAgent will be installed at next login."
+    exit 0
+fi
+
+CONSOLE_UID="$(/usr/bin/id -u "$CONSOLE_USER")"
+CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory | /usr/bin/awk '{print $2}')"
+USER_AGENT_DIR="${CONSOLE_HOME}/Library/LaunchAgents"
+USER_AGENT_PLIST="${USER_AGENT_DIR}/com.hyprmac.agent.plist"
+
+/bin/mkdir -p "$USER_AGENT_DIR"
+/usr/bin/install -m 644 -o "$CONSOLE_USER" -g staff \
+    /usr/local/share/hyprmac/com.hyprmac.agent.plist \
+    "$USER_AGENT_PLIST"
+
+/bin/rm -f "${USER_AGENT_DIR}/com.hyprmac.daemon.plist"
+/bin/launchctl bootout "gui/${CONSOLE_UID}/com.hyprmac.daemon" 2>/dev/null || true
+
+if /usr/bin/csrutil status | /usr/bin/grep -q "enabled"; then
+    echo "HyprMac: SIP is enabled. The WindowServer hook will remain inactive until SIP is disabled."
+elif ! /usr/sbin/nvram boot-args 2>/dev/null | /usr/bin/grep -q "arm64e_preview_abi"; then
+    echo "HyprMac: -arm64e_preview_abi is missing. The WindowServer hook will remain inactive until it is enabled."
+else
+    /bin/launchctl bootstrap system /Library/LaunchDaemons/com.hyprmac.inject.plist 2>/dev/null || \
+        /bin/launchctl load -w /Library/LaunchDaemons/com.hyprmac.inject.plist 2>/dev/null || true
+fi
+
+/bin/launchctl bootstrap "gui/${CONSOLE_UID}" "$USER_AGENT_PLIST" 2>/dev/null || \
+    /bin/su -l "$CONSOLE_USER" -c "/bin/launchctl load -w '$USER_AGENT_PLIST'" 2>/dev/null || true
+
+echo "HyprMac installed. Grant Accessibility access to HyprMac.app in System Settings > Privacy & Security > Accessibility."
+exit 0

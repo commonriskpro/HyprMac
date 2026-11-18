@@ -149,7 +149,7 @@ tar -xzf HyprMac-arm64e.tar.gz
 1. **Verifies Code Signature**: Ensures binaries are signed with an Apple Developer ID Application certificate. *(Ad-hoc signatures are never used, ensuring macOS Accessibility / TCC permissions persist across reboots).*
 2. **Deploys Binaries & App**: Installs `hypr-inject` and `libhyprserver.dylib` to `/usr/local/`, places `HyprMac.app` in `/Applications/`, and symlinks the global `hyprmac` CLI.
 3. **Installs System LaunchDaemon** (`/Library/LaunchDaemons/com.hyprmac.inject.plist`): Injects the compositor hook into `WindowServer` on system boot and maintains a lightweight privileged helper daemon (`/tmp/hyprmac-inject.sock`) for sub-millisecond, zero-process client window decoration stripping.
-4. **Installs User LaunchAgent** (`~/Library/LaunchAgents/com.hyprmac.daemon.plist`): Automatically launches the desktop daemon (HyprBar, hotkeys, Dwindle tiling) upon user login.
+4. **Installs User LaunchAgent** (`~/Library/LaunchAgents/com.hyprmac.agent.plist`): Automatically launches the user desktop agent (HyprBar, hotkeys, Dwindle tiling) upon user login.
 
 ---
 
@@ -217,7 +217,12 @@ sudo make install
 
 # 3. Create distributable release package
 make package
+
+# 4. Create a single end-user installer package
+make pkg
 ```
+
+`make pkg` produces `dist/HyprMac-<version>.pkg`, containing the app, native hooks, root LaunchDaemon, and user LaunchAgent payload.
 
 ---
 

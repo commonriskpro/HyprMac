@@ -26,16 +26,22 @@ endif
 
 BUILD_DIR = build
 
-.PHONY: all clean hook injector client build-hooks test test-swift test-ipc install install-daemon uninstall-daemon app install-app install-agent uninstall package
+.PHONY: all clean hook injector client build-hooks test test-swift test-ipc install install-daemon uninstall-daemon app install-app install-agent uninstall package pkg
+
+VERSION ?= 0.24.2
+PKG_IDENTIFIER ?= com.hyprmac.pkg
+PKG_PATH ?= dist/HyprMac-$(VERSION).pkg
 
 install: install-daemon install-agent
 
 install-agent: app
 	@mkdir -p $(HOME)/Library/LaunchAgents
-	cp -f native/daemon/com.hyprmac.daemon.plist $(HOME)/Library/LaunchAgents/com.hyprmac.daemon.plist
 	launchctl bootout gui/$$(id -u)/com.hyprmac.daemon 2>/dev/null || true
-	launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.hyprmac.daemon.plist 2>/dev/null || \
-	launchctl load -w $(HOME)/Library/LaunchAgents/com.hyprmac.daemon.plist
+	rm -f $(HOME)/Library/LaunchAgents/com.hyprmac.daemon.plist
+	launchctl bootout gui/$$(id -u)/com.hyprmac.agent 2>/dev/null || true
+	cp -f native/agent/com.hyprmac.agent.plist $(HOME)/Library/LaunchAgents/com.hyprmac.agent.plist
+	launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.hyprmac.agent.plist 2>/dev/null || \
+	launchctl load -w $(HOME)/Library/LaunchAgents/com.hyprmac.agent.plist
 	@sudo ln -sf /Applications/HyprMac.app/Contents/MacOS/HyprMac /usr/local/bin/hyprmac
 	@sudo ln -sf /Applications/HyprMac.app/Contents/MacOS/HyprMac /usr/local/bin/HyprMac
 
@@ -43,18 +49,46 @@ uninstall:
 	@./uninstall.sh
 
 package: all
-	@mkdir -p dist/package/build dist/package/native/injector dist/package/native/daemon
+	@mkdir -p dist/package/build dist/package/native/injector dist/package/native/agent
 	@cp -R /Applications/HyprMac.app dist/package/build/HyprMac.app
 	@cp $(BUILD_DIR)/hypr-inject dist/package/build/hypr-inject
 	@cp $(BUILD_DIR)/libhyprserver.dylib dist/package/build/libhyprserver.dylib
 	@cp $(BUILD_DIR)/libhyprclient.dylib dist/package/build/libhyprclient.dylib
 	@cp native/injector/com.hyprmac.inject.plist dist/package/native/injector/
-	@cp native/daemon/com.hyprmac.daemon.plist dist/package/native/daemon/
+	@cp native/agent/com.hyprmac.agent.plist dist/package/native/agent/
 	@cp install.sh dist/package/
 	@cp uninstall.sh dist/package/
 	@tar -czf dist/HyprMac-arm64e.tar.gz -C dist/package .
 	@rm -rf dist/package
 	@echo "✓ Distribution bundle packaged at dist/HyprMac-arm64e.tar.gz"
+
+pkg: all
+	@rm -rf dist/pkgroot dist/pkgscripts
+	@mkdir -p dist/pkgroot/Applications
+	@mkdir -p dist/pkgroot/Library/LaunchDaemons
+	@mkdir -p dist/pkgroot/usr/local/bin
+	@mkdir -p dist/pkgroot/usr/local/lib
+	@mkdir -p dist/pkgroot/usr/local/share/hyprmac
+	@mkdir -p dist/pkgscripts
+	@cp -R /Applications/HyprMac.app dist/pkgroot/Applications/HyprMac.app
+	@cp $(BUILD_DIR)/hypr-inject dist/pkgroot/usr/local/bin/hypr-inject
+	@cp $(BUILD_DIR)/libhyprserver.dylib dist/pkgroot/usr/local/lib/libhyprserver.dylib
+	@cp $(BUILD_DIR)/libhyprclient.dylib dist/pkgroot/usr/local/lib/libhyprclient.dylib
+	@cp native/injector/com.hyprmac.inject.plist dist/pkgroot/Library/LaunchDaemons/com.hyprmac.inject.plist
+	@cp native/agent/com.hyprmac.agent.plist dist/pkgroot/usr/local/share/hyprmac/com.hyprmac.agent.plist
+	@cp uninstall.sh dist/pkgroot/usr/local/share/hyprmac/uninstall.sh
+	@cp packaging/scripts/preinstall packaging/scripts/postinstall dist/pkgscripts/
+	@chmod +x dist/pkgscripts/preinstall dist/pkgscripts/postinstall dist/pkgroot/usr/local/share/hyprmac/uninstall.sh
+	@ln -sf /Applications/HyprMac.app/Contents/MacOS/HyprMac dist/pkgroot/usr/local/bin/hyprmac
+	@ln -sf /Applications/HyprMac.app/Contents/MacOS/HyprMac dist/pkgroot/usr/local/bin/HyprMac
+	pkgbuild --root dist/pkgroot \
+		--identifier $(PKG_IDENTIFIER) \
+		--version $(VERSION) \
+		--scripts dist/pkgscripts \
+		--install-location / \
+		$(PKG_PATH)
+	@rm -rf dist/pkgroot dist/pkgscripts
+	@echo "✓ Installer package built at $(PKG_PATH)"
 
 all: hook injector client app
 
@@ -81,7 +115,7 @@ app: client
 	codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app
 
 install-app: app
-	launchctl kickstart -k gui/$$(id -u)/com.hyprmac.daemon
+	launchctl kickstart -k gui/$$(id -u)/com.hyprmac.agent
 
 hook: $(BUILD_DIR)/libhyprserver.dylib
 

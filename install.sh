@@ -36,7 +36,7 @@ fi
 INJECT_BIN="${SCRIPT_DIR}/build/hypr-inject"
 SERVER_DYLIB="${SCRIPT_DIR}/build/libhyprserver.dylib"
 INJECT_PLIST="${SCRIPT_DIR}/native/injector/com.hyprmac.inject.plist"
-DAEMON_PLIST="${SCRIPT_DIR}/native/daemon/com.hyprmac.daemon.plist"
+AGENT_PLIST="${SCRIPT_DIR}/native/agent/com.hyprmac.agent.plist"
 
 # Verify pre-built binaries exist
 if [[ ! -f "$INJECT_BIN" || ! -f "$SERVER_DYLIB" || ! -d "$APP_SOURCE" ]]; then
@@ -91,16 +91,19 @@ sudo launchctl load -w /Library/LaunchDaemons/com.hyprmac.inject.plist
 echo -e "${BOLD}[4/4] Registering User Desktop LaunchAgent...${NC}"
 USER_AGENTS_DIR="${HOME}/Library/LaunchAgents"
 mkdir -p "$USER_AGENTS_DIR"
-cp -f "$DAEMON_PLIST" "${USER_AGENTS_DIR}/com.hyprmac.daemon.plist"
-chmod 644 "${USER_AGENTS_DIR}/com.hyprmac.daemon.plist"
 
 CURRENT_UID="$(id -u)"
 launchctl bootout "gui/${CURRENT_UID}/com.hyprmac.daemon" 2>/dev/null || true
-launchctl bootstrap "gui/${CURRENT_UID}" "${USER_AGENTS_DIR}/com.hyprmac.daemon.plist" 2>/dev/null || \
-launchctl load -w "${USER_AGENTS_DIR}/com.hyprmac.daemon.plist"
+rm -f "${USER_AGENTS_DIR}/com.hyprmac.daemon.plist"
+launchctl bootout "gui/${CURRENT_UID}/com.hyprmac.agent" 2>/dev/null || true
+cp -f "$AGENT_PLIST" "${USER_AGENTS_DIR}/com.hyprmac.agent.plist"
+chmod 644 "${USER_AGENTS_DIR}/com.hyprmac.agent.plist"
+
+launchctl bootstrap "gui/${CURRENT_UID}" "${USER_AGENTS_DIR}/com.hyprmac.agent.plist" 2>/dev/null || \
+launchctl load -w "${USER_AGENTS_DIR}/com.hyprmac.agent.plist"
 
 echo -e "\n${GREEN}${BOLD}✓ HyprMac successfully installed and activated!${NC}"
 echo -e "• Global CLI available: ${BOLD}hyprmac --help${NC}"
 echo -e "• Server hook status:   ${BOLD}hyprmac server-status${NC}"
-echo -e "• Desktop daemon logs:  ${BOLD}tail -f /tmp/hyprmac-daemon.log${NC}"
+echo -e "• Desktop agent logs:   ${BOLD}tail -f /tmp/hyprmac-agent.log${NC}"
 echo -e "\n${YELLOW}Note: If prompted, grant Accessibility permissions to ${BOLD}HyprMac.app${NC} in System Settings -> Privacy & Security -> Accessibility.${NC}"

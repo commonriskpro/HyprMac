@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.hyprmac.daemon</string>
+    <string>com.hyprmac.agent</string>
     <key>ProgramArguments</key>
     <array>
         <string>/Applications/HyprMac.app/Contents/MacOS/HyprMac</string>
@@ -14,9 +14,9 @@
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/hyprmac-daemon.log</string>
+    <string>/tmp/hyprmac-agent.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/hyprmac-daemon.log</string>
+    <string>/tmp/hyprmac-agent.log</string>
     <key>ProcessType</key>
     <string>Interactive</string>
 </dict>
