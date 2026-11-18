@@ -18,19 +18,22 @@ AUTO_IDENTITY := $(shell security find-identity -v -p codesigning 2>/dev/null | 
 endif
 
 SIGN_IDENTITY ?= $(if $(strip $(AUTO_IDENTITY)),$(AUTO_IDENTITY),-)
+AUTO_INSTALLER_IDENTITY := $(shell security find-identity -v -p basic 2>/dev/null | grep "Developer ID Installer:" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+INSTALLER_IDENTITY ?= $(AUTO_INSTALLER_IDENTITY)
 
-CODESIGN_FLAGS = --force
+CODESIGN_FLAGS = --force --options runtime
 ifneq ($(SIGN_IDENTITY),-)
 CODESIGN_FLAGS += --timestamp
 endif
 
 BUILD_DIR = build
 
-.PHONY: all clean hook injector client build-hooks test test-swift test-ipc install install-daemon uninstall-daemon app install-app install-agent uninstall package pkg
+.PHONY: all clean hook injector client build-hooks test test-swift test-ipc install install-daemon uninstall-daemon app install-app install-agent uninstall package pkg notarize sign
 
 VERSION ?= 0.24.2
 PKG_IDENTIFIER ?= com.hyprmac.pkg
 PKG_PATH ?= dist/HyprMac-$(VERSION).pkg
+NOTARY_PROFILE ?= hyprmac-notary
 
 install: install-daemon install-agent
 
@@ -48,7 +51,7 @@ install-agent: app
 uninstall:
 	@./uninstall.sh
 
-package: all
+package: sign
 	@mkdir -p dist/package/build dist/package/native/injector dist/package/native/agent
 	@cp -R /Applications/HyprMac.app dist/package/build/HyprMac.app
 	@cp $(BUILD_DIR)/hypr-inject dist/package/build/hypr-inject
@@ -62,7 +65,7 @@ package: all
 	@rm -rf dist/package
 	@echo "✓ Distribution bundle packaged at dist/HyprMac-arm64e.tar.gz"
 
-pkg: all
+pkg: sign
 	@rm -rf dist/pkgroot dist/pkgscripts
 	@mkdir -p dist/pkgroot/Applications
 	@mkdir -p dist/pkgroot/Library/LaunchDaemons
@@ -87,10 +90,29 @@ pkg: all
 		--scripts dist/pkgscripts \
 		--install-location / \
 		$(PKG_PATH)
+	@if [ -n "$(INSTALLER_IDENTITY)" ]; then \
+		productsign --sign "$(INSTALLER_IDENTITY)" --timestamp "$(PKG_PATH)" "$(PKG_PATH).signed"; \
+		mv "$(PKG_PATH).signed" "$(PKG_PATH)"; \
+	else \
+		echo "Warning: Developer ID Installer identity not found; package remains unsigned."; \
+	fi
 	@rm -rf dist/pkgroot dist/pkgscripts
 	@echo "✓ Installer package built at $(PKG_PATH)"
 
+notarize: pkg
+	xcrun notarytool submit $(PKG_PATH) --keychain-profile $(NOTARY_PROFILE) --wait
+	xcrun stapler staple $(PKG_PATH)
+	xcrun stapler validate $(PKG_PATH)
+
 all: hook injector client app
+
+sign: all
+	@codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) $(BUILD_DIR)/libhyprserver.dylib
+	@codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) $(BUILD_DIR)/libhyprclient.dylib
+	@codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) --entitlements native/injector/entitlements.plist $(BUILD_DIR)/hypr-inject
+	@codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
+	@codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app/Contents/MacOS/HyprMac
+	@codesign -s "$(SIGN_IDENTITY)" $(CODESIGN_FLAGS) /Applications/HyprMac.app
 
 build-hooks: hook client injector
 

@@ -220,9 +220,21 @@ make package
 
 # 4. Create a single end-user installer package
 make pkg
+
+# 5. Notarize after storing notarytool credentials
+make notarize NOTARY_PROFILE=hyprmac-notary
 ```
 
-`make pkg` produces `dist/HyprMac-<version>.pkg`, containing the app, native hooks, root LaunchDaemon, and user LaunchAgent payload.
+`make pkg` produces `dist/HyprMac-<version>.pkg`, containing the app, native hooks, root LaunchDaemon, and user LaunchAgent payload. It automatically signs the app and package when valid Developer ID Application and Developer ID Installer identities are present.
+
+Before notarizing, create a reusable `notarytool` credential profile:
+
+```bash
+xcrun notarytool store-credentials hyprmac-notary \
+  --apple-id "your-apple-id" \
+  --team-id "YOUR_TEAM_ID" \
+  --password "app-specific-password"
+```
 
 ---
 
