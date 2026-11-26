@@ -91,19 +91,25 @@ public struct DisplayOutput: Identifiable, Equatable, Sendable {
         hitTestingAppKitPoint point: CGPoint,
         displays: [DisplayOutput]
     ) -> CGDirectDisplayID? {
-        displays
-            .filter { $0.containsAppKitPoint(point) }
-            .sorted {
-                if $0.appKitFrame.minX != $1.appKitFrame.minX {
-                    return $0.appKitFrame.minX < $1.appKitFrame.minX
+        var match: DisplayOutput?
+        for display in displays where display.containsAppKitPoint(point) {
+            if let current = match {
+                if display.appKitFrame.minX != current.appKitFrame.minX {
+                    if display.appKitFrame.minX < current.appKitFrame.minX {
+                        match = display
+                    }
+                } else if display.appKitFrame.minY != current.appKitFrame.minY {
+                    if display.appKitFrame.minY < current.appKitFrame.minY {
+                        match = display
+                    }
+                } else if display.displayID < current.displayID {
+                    match = display
                 }
-                if $0.appKitFrame.minY != $1.appKitFrame.minY {
-                    return $0.appKitFrame.minY < $1.appKitFrame.minY
-                }
-                return $0.displayID < $1.displayID
+            } else {
+                match = display
             }
-            .first?
-            .displayID
+        }
+        return match?.displayID
     }
 
     /// Returns the display containing a CoreGraphics-global point using stable
@@ -112,18 +118,25 @@ public struct DisplayOutput: Identifiable, Equatable, Sendable {
         hitTestingCGPoint point: CGPoint,
         displays: [DisplayOutput]
     ) -> DisplayOutput? {
-        displays
-            .filter { $0.containsCGPoint(point) }
-            .sorted {
-                if $0.frame.minX != $1.frame.minX {
-                    return $0.frame.minX < $1.frame.minX
+        var match: DisplayOutput?
+        for display in displays where display.containsCGPoint(point) {
+            if let current = match {
+                if display.frame.minX != current.frame.minX {
+                    if display.frame.minX < current.frame.minX {
+                        match = display
+                    }
+                } else if display.frame.minY != current.frame.minY {
+                    if display.frame.minY < current.frame.minY {
+                        match = display
+                    }
+                } else if display.displayID < current.displayID {
+                    match = display
                 }
-                if $0.frame.minY != $1.frame.minY {
-                    return $0.frame.minY < $1.frame.minY
-                }
-                return $0.displayID < $1.displayID
+            } else {
+                match = display
             }
-            .first
+        }
+        return match
     }
 
     /// Resolves an AppKit-global pointer position. Focus is used only when the

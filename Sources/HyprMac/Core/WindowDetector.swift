@@ -637,12 +637,15 @@ public final class WindowDetector: @unchecked Sendable {
             }
         }
 
-        // A native fullscreen window always covers one whole display. Check the
-        // cheap geometry first and only pay for an AX round-trip when the
-        // WindowServer did not give us bounds.
+        // A native fullscreen window always covers one whole display, so a
+        // matching frame is conclusive. A mismatched frame is not: during the
+        // fullscreen animation the bounds can still be transitioning, and
+        // AXFullScreen remains authoritative.
         if let wb = SkyLightBridge.shared.getWindowBounds(windowID: windowID) ?? getWindowBounds(windowID: windowID, pid: pid) {
             let bounds = displayBounds ?? activeDisplayBounds()
-            return isFullscreenFrame(wb, displayBounds: bounds)
+            if isFullscreenFrame(wb, displayBounds: bounds) {
+                return true
+            }
         }
 
         if let winElem = getWindowAXElement(windowID: windowID, pid: pid) {

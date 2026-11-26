@@ -349,6 +349,7 @@ public final class HyprServerBridge: @unchecked Sendable {
     private let transformQueue = DispatchQueue(label: "com.hyprmac.server-bridge.transforms", qos: .userInteractive)
     private let transformQueueKey = DispatchSpecificKey<Void>()
     private let transformStateLock = NSLock()
+    private let availabilityLock = NSLock()
     private var pendingWorkspaceTransform: [(windowID: CGWindowID, transform: CGAffineTransform, alpha: Float)]?
     private var transformSendInFlight = false
 
@@ -359,6 +360,7 @@ public final class HyprServerBridge: @unchecked Sendable {
     private var rspRingBase: UnsafeMutablePointer<UInt8>? = nil
 
     private var _isAvailable: Bool = false
+    private var _cachedAvailability = false
     private var authToken: Data?
     private var sequenceCounter: UInt32 = 0
     private var triggerFd: Int32 = -1
@@ -441,7 +443,9 @@ public final class HyprServerBridge: @unchecked Sendable {
     }
 
     public var isAvailable: Bool {
-        executeOnQueue { _isAvailable && shmBase != nil }
+        availabilityLock.lock()
+        defer { availabilityLock.unlock() }
+        return _cachedAvailability
     }
 
     public var isAuthenticated: Bool {
@@ -490,6 +494,7 @@ public final class HyprServerBridge: @unchecked Sendable {
                 ringLockFD = -1
             }
             _isAvailable = false
+            self.setCachedAvailability(false)
         }
     }
 
@@ -501,6 +506,12 @@ public final class HyprServerBridge: @unchecked Sendable {
         } else {
             return try queue.sync(execute: block)
         }
+    }
+
+    private func setCachedAvailability(_ available: Bool) {
+        availabilityLock.lock()
+        _cachedAvailability = available
+        availabilityLock.unlock()
     }
 
     /// Serializes a request/response pair against every other local client.
@@ -557,6 +568,7 @@ public final class HyprServerBridge: @unchecked Sendable {
                 os_log(.error, log: self.log, "Failed to open shared memory file %{public}s: %{public}s (errno %d)",
                        path, String(cString: strerror(err)), err)
                 self._isAvailable = false
+                self.setCachedAvailability(false)
                 return false
             }
 
@@ -568,6 +580,7 @@ public final class HyprServerBridge: @unchecked Sendable {
                        String(cString: strerror(err)), err)
                 Darwin.close(fd)
                 self._isAvailable = false
+                self.setCachedAvailability(false)
                 return false
             }
 
@@ -578,6 +591,7 @@ public final class HyprServerBridge: @unchecked Sendable {
                        String(cString: strerror(err)), err)
                 Darwin.close(fd)
                 self._isAvailable = false
+                self.setCachedAvailability(false)
                 return false
             }
 
@@ -615,6 +629,7 @@ public final class HyprServerBridge: @unchecked Sendable {
 
             let wasAvailable = self._isAvailable
             self._isAvailable = true
+            self.setCachedAvailability(true)
 
             os_log(.info, log: self.log, "Shared memory initialized successfully (64KB mapped at %{public}s)", path)
 

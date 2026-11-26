@@ -489,18 +489,25 @@ final class RofiTests: XCTestCase {
         XCTAssertFalse(window.isOpaque)
     }
 
-    func testWallpaperGalleryCategoryFiltering() {
+    func testWallpaperGalleryCategoryFiltering() throws {
         let window = WallpaperGalleryWindow()
         defer {
             window.dismiss()
             window.close()
         }
 
-        window.selectCategory("blue")
+        let categories = WallpaperGalleryWindow.computeCategories(
+            from: WallpaperScanner.shared.scan()
+        )
+        guard let target = categories.first(where: { $0.name != "all" })?.name else {
+            throw XCTSkip("No wallpaper categories are available in this environment")
+        }
+
+        window.selectCategory(target)
         XCTAssertFalse(window.gridView.cardViews.isEmpty)
         for card in window.gridView.cardViews {
             let cat = card.item.category.lowercased()
-            XCTAssertTrue(cat.contains("blue"), "Item in category 'blue' must belong to blue folder: \(cat)")
+            XCTAssertTrue(cat.contains(target), "Item in category '\(target)' must belong to that folder: \(cat)")
         }
 
         window.cycleCategory(forward: true)

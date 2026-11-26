@@ -153,6 +153,22 @@ public enum NetworkMonitor {
         refreshAsync()
     }
 
+    public static func stopMonitoring() {
+        guard isInitialized else { return }
+        isInitialized = false
+
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        wifiObserver = nil
+
+        // Keep all CoreWLAN teardown on the same serial queue that started it.
+        monitorQueue.async {
+            let client = CWWiFiClient.shared()
+            client.delegate = nil
+            try? client.stopMonitoringAllEvents()
+        }
+    }
+
     public static func refreshAsync() {
         // Request location permission so macOS allows SSID reading
         Task { @MainActor in

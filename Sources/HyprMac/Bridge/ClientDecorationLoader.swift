@@ -13,11 +13,14 @@ public final class ClientDecorationLoader: @unchecked Sendable {
     private var activateObserverToken: (any NSObjectProtocol)?
     private var termObserverToken: (any NSObjectProtocol)?
     private var isRunning: Bool = false
+    private var resolvedBinaryPaths: [String: String] = [:]
     private let queue = DispatchQueue(label: "org.hyprmac.decoration-loader", qos: .userInitiated)
 
     private init() {}
 
     public func start(stripDecorations: Bool) {
+        guard stripDecorations else { return }
+
         lock.lock()
         guard !isRunning else {
             lock.unlock()
@@ -25,8 +28,6 @@ public final class ClientDecorationLoader: @unchecked Sendable {
         }
         isRunning = true
         lock.unlock()
-
-        guard stripDecorations else { return }
 
         // Symmetrically prune terminated PIDs
         termObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
@@ -161,8 +162,6 @@ public final class ClientDecorationLoader: @unchecked Sendable {
         let bundleId = app.bundleIdentifier ?? ""
 
         if isIgnored(appName: appName, bundleId: bundleId) {
-            print("[HyprMac] Skipping client attachment for self-theming app: \(appName) (\(bundleId))")
-            fflush(stdout)
             return
         }
 
@@ -324,6 +323,13 @@ public final class ClientDecorationLoader: @unchecked Sendable {
     }
 
     private func resolveBinary(name: String) -> String? {
+        lock.lock()
+        if let cached = resolvedBinaryPaths[name] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
         let home = NSHomeDirectory()
         var searchPaths: [String] = []
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path {
@@ -339,6 +345,9 @@ public final class ClientDecorationLoader: @unchecked Sendable {
 
         for path in searchPaths {
             if FileManager.default.fileExists(atPath: path) {
+                lock.lock()
+                resolvedBinaryPaths[name] = path
+                lock.unlock()
                 return path
             }
         }

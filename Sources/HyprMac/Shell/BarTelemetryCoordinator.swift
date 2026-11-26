@@ -139,6 +139,7 @@ public final class BarTelemetryCoordinator {
 
         BatteryMonitor.stopMonitoring()
         VolumeMonitor.stopMonitoring()
+        NetworkMonitor.stopMonitoring()
         MusicMonitor.shared.onTrackChange = nil
         MusicMonitor.shared.stop()
 

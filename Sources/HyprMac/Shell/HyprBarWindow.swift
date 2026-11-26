@@ -188,6 +188,7 @@ public final class HyprBarWindow: NSPanel {
             isFullscreenAutoHide = false
             isRevealedInFullscreen = false
             stopFullscreenMouseTracking()
+            barView.startTimers()
             orderFrontRegardless()
             ignoresMouseEvents = false
             reapplyMenuBarExemption()
@@ -214,6 +215,7 @@ public final class HyprBarWindow: NSPanel {
         guard isFullscreenAutoHide else { return }
         cancelPendingHide()
         isRevealedInFullscreen = true
+        barView.startTimers()
         orderFrontRegardless()
         ignoresMouseEvents = false
         reapplyMenuBarExemption()
@@ -244,6 +246,7 @@ public final class HyprBarWindow: NSPanel {
         cancelPendingHide()
         isRevealedInFullscreen = false
         ignoresMouseEvents = true
+        barView.stopTimers()
 
         let screen = targetScreen
         guard let screenFrame = screen?.frame, screenFrame.width > 0, screenFrame.height > 0 else {
@@ -309,8 +312,17 @@ public final class HyprBarWindow: NSPanel {
     public func startFullscreenMouseTracking() {
         stopFullscreenMouseTracking()
         mouseTrackingGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.handleCursorLocation(NSEvent.mouseLocation, animated: true, immediateHide: false)
+            guard let self else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.handleCursorLocation(NSEvent.mouseLocation, animated: true, immediateHide: false)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.handleCursorLocation(NSEvent.mouseLocation, animated: true, immediateHide: false)
+                    }
+                }
             }
         }
         mouseTrackingLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in

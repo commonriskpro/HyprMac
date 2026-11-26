@@ -87,6 +87,42 @@ final class WindowDragAndMultiMonitorFixTests: XCTestCase {
         XCTAssertEqual(lowerTop.clampedLocation, CGPoint(x: 500, y: 912))
     }
 
+    func testDisplayHitTestingIsDeterministicForOverlappingFrames() {
+        let left = DisplayOutput(
+            displayID: primaryID,
+            frame: CGRect(x: 0, y: 0, width: 200, height: 200),
+            visibleFrame: CGRect(x: 0, y: 0, width: 200, height: 200),
+            appKitReferenceMaxY: 200
+        )
+        let overlapping = DisplayOutput(
+            displayID: secondaryID,
+            frame: CGRect(x: 50, y: 50, width: 200, height: 200),
+            visibleFrame: CGRect(x: 50, y: 50, width: 200, height: 200),
+            appKitReferenceMaxY: 200
+        )
+        let point = CGPoint(x: 75, y: 75)
+
+        XCTAssertEqual(
+            DisplayOutput.display(hitTestingCGPoint: point, displays: [left, overlapping])?.displayID,
+            primaryID
+        )
+        XCTAssertEqual(
+            DisplayOutput.display(hitTestingCGPoint: point, displays: [overlapping, left])?.displayID,
+            primaryID
+        )
+
+        let sameFrameA = DisplayOutput(
+            displayID: secondaryID,
+            frame: left.frame,
+            visibleFrame: left.frame,
+            appKitReferenceMaxY: 200
+        )
+        XCTAssertEqual(
+            DisplayOutput.display(hitTestingCGPoint: point, displays: [sameFrameA, left])?.displayID,
+            primaryID
+        )
+    }
+
     // MARK: - HiddenWindowPlacement Bottom-Left Corner Check
 
     func testHiddenWindowPlacementBottomLeftFlipsWhenLeftMonitorOverlaps() {

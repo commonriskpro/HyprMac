@@ -521,7 +521,10 @@ public final class AnimationEngine {
             for entry in initialEntries {
                 skyLight.setWindowAlpha(windowID: entry.windowID, alpha: entry.alpha)
             }
-            HyprServerBridge.shared.setWorkspaceTransformAsync(entries: initialEntries)
+            // The initial transform must land before display updates are
+            // re-enabled, otherwise the first frame can flash at its final
+            // position when the direct SkyLight transaction path is absent.
+            HyprServerBridge.shared.setWorkspaceTransform(entries: initialEntries)
         }
 
         let animation = ActiveWorkspaceAnimation(

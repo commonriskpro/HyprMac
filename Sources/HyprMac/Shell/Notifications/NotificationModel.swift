@@ -3,6 +3,17 @@ import Foundation
 
 /// Native notification model matching SwayNC / mxmrn representation.
 public struct HyprNotification: Sendable, Identifiable, Equatable {
+    nonisolated(unsafe) private static let appNameCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 128
+        return cache
+    }()
+    nonisolated(unsafe) private static let appIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
     public let id: UUID
     public let appIdentifier: String
     public let appName: String
@@ -54,25 +65,41 @@ public struct HyprNotification: Sendable, Identifiable, Equatable {
 
     /// Resolves human-friendly display name from a macOS bundle identifier.
     public static func resolveAppName(for bundleIdentifier: String) -> String {
+        let cacheKey = bundleIdentifier as NSString
+        if let cached = appNameCache.object(forKey: cacheKey) {
+            return cached as String
+        }
+
+        let resolvedName: String
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
             if let localizedName = (try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName) {
-                return localizedName
+                resolvedName = localizedName
+            } else {
+                resolvedName = url.deletingPathExtension().lastPathComponent
             }
-            return url.deletingPathExtension().lastPathComponent
+        } else {
+            let components = bundleIdentifier.split(separator: ".")
+            if let last = components.last, !last.isEmpty {
+                let s = String(last)
+                resolvedName = s.prefix(1).uppercased() + s.dropFirst()
+            } else {
+                resolvedName = bundleIdentifier
+            }
         }
-        let components = bundleIdentifier.split(separator: ".")
-        if let last = components.last, !last.isEmpty {
-            let s = String(last)
-            return s.prefix(1).uppercased() + s.dropFirst()
-        }
-        return bundleIdentifier
+        appNameCache.setObject(resolvedName as NSString, forKey: cacheKey)
+        return resolvedName
     }
 
     /// Resolves 48x48 app icon from a macOS bundle identifier.
     public static func resolveAppIcon(for bundleIdentifier: String) -> NSImage? {
+        let cacheKey = bundleIdentifier as NSString
+        if let cached = appIconCache.object(forKey: cacheKey) {
+            return cached
+        }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
             let img = NSWorkspace.shared.icon(forFile: url.path)
             img.size = NSSize(width: 48, height: 48)
+            appIconCache.setObject(img, forKey: cacheKey)
             return img
         }
         return nil

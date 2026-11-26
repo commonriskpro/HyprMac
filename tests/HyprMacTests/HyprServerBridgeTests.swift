@@ -173,4 +173,14 @@ final class HyprServerBridgeTests: XCTestCase {
         XCTAssertTrue(bridge.resetWorkspaceTransforms(windowIDs: []))
         XCTAssertTrue(bridge.setWorkspaceTransform(entries: []))
     }
+
+    func testCachedAvailabilityTracksSharedMemorySetup() {
+        let path = "/tmp/hyprmac-availability-\(UUID().uuidString).shm"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let bridge = HyprServerBridge(shmPath: path, socketPath: "/tmp/hyprmac-test.sock")
+        XCTAssertFalse(bridge.isAvailable)
+        XCTAssertTrue(bridge.setupSharedMemory(path: path))
+        XCTAssertTrue(bridge.isAvailable)
+    }
 }

@@ -114,6 +114,18 @@ public struct MouseBinding: Sendable, Equatable {
     }
 }
 
+private final class EventTapThreadState: @unchecked Sendable {
+    let machPort: CFMachPort
+    let source: CFRunLoopSource
+    let ready = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+
+    init(machPort: CFMachPort, source: CFRunLoopSource) {
+        self.machPort = machPort
+        self.source = source
+    }
+}
+
 /// Core global keybinding manager for HyprMac.
 /// Captures global hotkeys via CGEvent.tapCreate and dispatches Hyprland actions.
 public final class KeybindManager: @unchecked Sendable {
@@ -137,8 +149,14 @@ public final class KeybindManager: @unchecked Sendable {
     private var _lastDragDispatchTime: TimeInterval = 0
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var eventTapThread: Thread?
+    private var eventTapRunLoop: CFRunLoop?
+    private var eventTapFinished: DispatchSemaphore?
     public private(set) var isRunning: Bool = false
     private var hasLoggedTapFailure: Bool = false
+    private var isMenuBarEdgeRevealActive = false
+    private var menuBarEdgeRevealDisplayID: CGDirectDisplayID?
+    private var isMenuBarClampActive = false
     private let pointerLocationProvider: @Sendable () -> CGPoint
     private let focusedWindowProvider: @Sendable () -> FocusedWindowInfo?
     private let pointerTopologyProvider: @Sendable (CGPoint) -> PointerTopologyCapture
@@ -545,16 +563,19 @@ public final class KeybindManager: @unchecked Sendable {
     @discardableResult
     public func start() -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-
-        if isRunning { return true }
+        if isRunning {
+            lock.unlock()
+            return true
+        }
 
         let callback: CGEventTapCallBack = { proxy, type, event, refcon in
             guard let refcon = refcon else {
                 return Unmanaged.passUnretained(event)
             }
             let manager = Unmanaged<KeybindManager>.fromOpaque(refcon).takeUnretainedValue()
-            return manager.handleEvent(proxy: proxy, type: type, event: event)
+            return autoreleasepool {
+                manager.handleEvent(proxy: proxy, type: type, event: event)
+            }
         }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
@@ -594,39 +615,103 @@ public final class KeybindManager: @unchecked Sendable {
                 print("[KeybindManager] Failed to create CGEvent tap. Accessibility permission required.")
                 hasLoggedTapFailure = true
             }
+            lock.unlock()
             return false
         }
         hasLoggedTapFailure = false
         print("[+] [KeybindManager] CGEvent tap created and active.")
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, machPort, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: machPort, enable: true)
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, machPort, 0) else {
+            CFMachPortInvalidate(machPort)
+            lock.unlock()
+            return false
+        }
+        let threadState = EventTapThreadState(machPort: machPort, source: source)
+        let thread = Thread { [weak self, threadState] in
+            guard let self else {
+                threadState.ready.signal()
+                threadState.finished.signal()
+                return
+            }
+
+            autoreleasepool {
+                let runLoop = CFRunLoopGetCurrent()
+                self.lock.lock()
+                self.eventTapRunLoop = runLoop
+                let shouldRun = self.isRunning
+                self.lock.unlock()
+
+                guard shouldRun else {
+                    threadState.ready.signal()
+                    threadState.finished.signal()
+                    return
+                }
+
+                CFRunLoopAddSource(runLoop, threadState.source, .commonModes)
+                CGEvent.tapEnable(tap: threadState.machPort, enable: true)
+                threadState.ready.signal()
+                CFRunLoopRun()
+                CGEvent.tapEnable(tap: threadState.machPort, enable: false)
+                CFRunLoopRemoveSource(runLoop, threadState.source, .commonModes)
+                threadState.finished.signal()
+            }
+        }
+        thread.name = "com.hyprmac.event-tap"
+        thread.qualityOfService = QualityOfService.userInteractive
 
         self.eventTap = machPort
         self.runLoopSource = source
+        self.eventTapThread = thread
+        self.eventTapFinished = threadState.finished
         self.isRunning = true
-        return true
+        thread.start()
+        lock.unlock()
+
+        threadState.ready.wait()
+        lock.lock()
+        let started = isRunning
+        lock.unlock()
+        return started
     }
 
     /// Stops intercepting keyboard events and removes the RunLoop source.
     public func stop() {
         lock.lock()
-        defer { lock.unlock() }
-
-        guard isRunning else { return }
-
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        guard isRunning else {
+            lock.unlock()
+            return
         }
 
+        let tap = eventTap
+        let runLoop = eventTapRunLoop
+        let thread = eventTapThread
+        let finished = eventTapFinished
         self.eventTap = nil
         self.runLoopSource = nil
+        self.eventTapThread = nil
+        self.eventTapRunLoop = nil
+        self.eventTapFinished = nil
+        self.isMenuBarEdgeRevealActive = false
+        self.menuBarEdgeRevealDisplayID = nil
+        self.isMenuBarClampActive = false
         self.isRunning = false
+        lock.unlock()
+
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let runLoop {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                CFRunLoopStop(runLoop)
+            }
+            CFRunLoopWakeUp(runLoop)
+        }
+        if let finished, thread !== Thread.current {
+            _ = finished.wait(timeout: .now() + 1.0)
+        }
+        if let tap {
+            CFMachPortInvalidate(tap)
+        }
     }
 
     /// Restarts the event tap with updated events of interest.
@@ -660,7 +745,10 @@ public final class KeybindManager: @unchecked Sendable {
     @discardableResult
     internal func handleEvent(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            lock.lock()
+            let tap = eventTap
+            lock.unlock()
+            if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)
@@ -744,7 +832,16 @@ public final class KeybindManager: @unchecked Sendable {
                     cgLocation: loc,
                     displays: PointerTopologyRegistry.shared.allOutputs()
                 )
-                if topEdge.shouldRevealBar {
+                lock.lock()
+                let revealChanged = topEdge.shouldRevealBar &&
+                    (!isMenuBarEdgeRevealActive || menuBarEdgeRevealDisplayID != topEdge.displayID)
+                isMenuBarEdgeRevealActive = topEdge.shouldRevealBar
+                menuBarEdgeRevealDisplayID = topEdge.shouldRevealBar ? topEdge.displayID : nil
+                let clampChanged = (topEdge.clampedLocation != nil) != isMenuBarClampActive
+                isMenuBarClampActive = topEdge.clampedLocation != nil
+                lock.unlock()
+
+                if revealChanged {
                     let targetDisplayID = topEdge.displayID
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
@@ -759,7 +856,9 @@ public final class KeybindManager: @unchecked Sendable {
                     }
                 }
                 if let clamped = topEdge.clampedLocation {
-                    _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
+                    if clampChanged {
+                        _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
+                    }
                     // Shield WindowServer's raw top-edge hover trigger by clamping y to 12.0,
                     // while still permitting interaction with HyprBar (Y: 5..37)
                     event.location = clamped

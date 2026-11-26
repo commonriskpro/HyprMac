@@ -515,12 +515,12 @@ static bool is_border_wid(uint32_t wid) {
     return false;
 }
 
-static void draw_border_fill(CGSConnectionID cid, uint32_t bwid, CGSize size, uint32_t argb_color) {
-    if (bwid == 0 || size.width <= 0.0 || size.height <= 0.0) return;
+static bool draw_border_fill(CGSConnectionID cid, uint32_t bwid, CGSize size, uint32_t argb_color) {
+    if (bwid == 0 || size.width <= 0.0 || size.height <= 0.0) return false;
     CGContextRef ctx = CGWindowContextCreate(cid, bwid, NULL);
     if (!ctx) {
         hypr_log("draw_border_fill: CGWindowContextCreate returned NULL for bwid=%u", bwid);
-        return;
+        return false;
     }
 
     CGFloat a = ((argb_color >> 24) & 0xFF) / 255.0;
@@ -535,6 +535,7 @@ static void draw_border_fill(CGSConnectionID cid, uint32_t bwid, CGSize size, ui
     CGContextFillRect_p(ctx, CGRectMake(0, 0, size.width, size.height));
     CGContextFlush_p(ctx);
     CGContextRelease_p(ctx);
+    return true;
 }
 
 static HyprManagedWindow *managed_window_find(uint32_t wid);
@@ -575,6 +576,8 @@ static void create_or_update_border_overlay(CGSConnectionID cid, uint32_t wid) {
             HyprManagedWindow *w = managed_window_find(wid);
             if (w && w->border_wid == border_wid) {
                 w->border_wid = 0;
+                w->drawn_valid = false;
+                w->drawn_color = 0;
             }
             os_unfair_lock_unlock(&g_state_lock);
         }
@@ -611,6 +614,8 @@ static void create_or_update_border_overlay(CGSConnectionID cid, uint32_t wid) {
             HyprManagedWindow *w = managed_window_find(wid);
             if (w && w->border_wid == old_bwid) {
                 w->border_wid = 0;
+                w->drawn_valid = false;
+                w->drawn_color = 0;
             }
             os_unfair_lock_unlock(&g_state_lock);
         }
@@ -645,6 +650,8 @@ static void create_or_update_border_overlay(CGSConnectionID cid, uint32_t wid) {
         HyprManagedWindow *w = managed_window_find(wid);
         if (w && w->active) {
             w->border_wid = bwid;
+            w->drawn_valid = false;
+            w->drawn_color = 0;
         } else {
             orphan_bwid = bwid;
         }
@@ -673,14 +680,15 @@ static void create_or_update_border_overlay(CGSConnectionID cid, uint32_t wid) {
     }
 
     if (needs_redraw || recreated) {
-        draw_border_fill(conn, border_wid, borderBounds.size, color);
-        os_unfair_lock_lock(&g_state_lock);
-        HyprManagedWindow *w = managed_window_find(wid);
-        if (w && w->border_wid == border_wid) {
-            w->drawn_color = color;
-            w->drawn_valid = true;
+        if (draw_border_fill(conn, border_wid, borderBounds.size, color)) {
+            os_unfair_lock_lock(&g_state_lock);
+            HyprManagedWindow *w = managed_window_find(wid);
+            if (w && w->border_wid == border_wid) {
+                w->drawn_color = color;
+                w->drawn_valid = true;
+            }
+            os_unfair_lock_unlock(&g_state_lock);
         }
-        os_unfair_lock_unlock(&g_state_lock);
     }
 }
 
