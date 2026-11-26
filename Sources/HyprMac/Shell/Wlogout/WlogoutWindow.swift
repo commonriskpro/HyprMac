@@ -314,6 +314,7 @@ public final class WlogoutWindow: NSWindow {
     public let items: [WlogoutItem]
     public let actionDispatcher: WlogoutActionDispatcherProtocol
     public var onDismiss: (@MainActor () -> Void)?
+    public var onClose: (@MainActor () -> Void)?
     public var onActionExecuted: (@MainActor (WlogoutItem) -> Void)?
 
     private var overlayView: WlogoutOverlayView?
@@ -369,12 +370,14 @@ public final class WlogoutWindow: NSWindow {
 
     public func dismiss() {
         close()
+        onClose?()
         onDismiss?()
     }
 
     public func execute(item: WlogoutItem) {
         actionDispatcher.dispatch(item: item)
         close()
+        onClose?()
         onActionExecuted?(item)
     }
 

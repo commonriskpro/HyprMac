@@ -157,8 +157,8 @@ public final class BarTelemetryCoordinator {
 
     private func startTimerIfNeeded() {
         guard isRunning, updateTimer == nil else { return }
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 let views = self.pruneDeadSubscribers()
                 guard !views.isEmpty else {
@@ -173,6 +173,11 @@ public final class BarTelemetryCoordinator {
                 }
             }
         }
+        // Let the system coalesce this wakeup with other timers instead of
+        // waking the CPU at an exact 1.000 s cadence forever.
+        timer.tolerance = 0.15
+        RunLoop.main.add(timer, forMode: .common)
+        updateTimer = timer
     }
 
     private func stopTimer() {

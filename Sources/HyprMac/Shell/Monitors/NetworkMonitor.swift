@@ -81,6 +81,7 @@ public enum NetworkMonitor {
     )
 
     nonisolated(unsafe) private static var cachedSSID: String = "Wi-Fi"
+    nonisolated(unsafe) private static var cachedPowerOn: Bool = true
     nonisolated(unsafe) private static var isInitialized: Bool = false
     nonisolated(unsafe) private static var wifiObserver: WiFiEventObserver?
     nonisolated(unsafe) private static var locationManager: CLLocationManager?
@@ -124,12 +125,16 @@ public enum NetworkMonitor {
         let observer = WiFiEventObserver()
         wifiObserver = observer
 
-        let client = CWWiFiClient.shared()
-        client.delegate = observer
-        _ = try? client.startMonitoringEvent(with: .ssidDidChange)
-        _ = try? client.startMonitoringEvent(with: .linkDidChange)
-        _ = try? client.startMonitoringEvent(with: .powerDidChange)
-        _ = try? client.startMonitoringEvent(with: .bssidDidChange)
+        // CWWiFiClient talks to configd over XPC; keep its first call off the
+        // main runloop so launch is not blocked by Wi-Fi daemon latency.
+        monitorQueue.async {
+            let client = CWWiFiClient.shared()
+            client.delegate = observer
+            _ = try? client.startMonitoringEvent(with: .ssidDidChange)
+            _ = try? client.startMonitoringEvent(with: .linkDidChange)
+            _ = try? client.startMonitoringEvent(with: .powerDidChange)
+            _ = try? client.startMonitoringEvent(with: .bssidDidChange)
+        }
 
         // Reactive kernel-level network path monitoring via NWPathMonitor (zero subprocesses, zero ipconfig polling)
         let monitor = NWPathMonitor()
@@ -154,9 +159,16 @@ public enum NetworkMonitor {
             requestAuthorizationIfNeeded()
         }
 
+        monitorQueue.async {
+            refreshNow()
+        }
+    }
+
+    private static func refreshNow() {
         // 1. Direct CoreWLAN interface reading
         if let wifiIface = CWWiFiClient.shared().interface() {
-            if !wifiIface.powerOn() {
+            cachedPowerOn = wifiIface.powerOn()
+            if !cachedPowerOn {
                 updateCachedSSID("Off")
                 return
             }
@@ -188,7 +200,7 @@ public enum NetworkMonitor {
     }
 
     public static func isWiFiPoweredOn() -> Bool {
-        CWWiFiClient.shared().interface()?.powerOn() ?? false
+        cachedPowerOn
     }
 
     /// Scans visible Wi-Fi networks without blocking the main thread.
@@ -264,6 +276,7 @@ public enum NetworkMonitor {
             throw NetworkMonitorError.operationFailed(error.localizedDescription)
         }
 
+        cachedPowerOn = enabled
         updateCachedSSID(enabled ? "Disconnected" : "Off")
         refreshAsync()
     }

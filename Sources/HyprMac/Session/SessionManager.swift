@@ -84,6 +84,8 @@ public final class SessionManager: @unchecked Sendable {
     public var commandRunner: CommandRunner?
 
     private let lock = NSLock()
+    private var cachedState: SessionState?
+    private var cachedModificationDate: Date?
 
     public init(
         stateFilePath: String = "~/.config/hypr/session.json",
@@ -111,12 +113,19 @@ public final class SessionManager: @unchecked Sendable {
 
         let expanded = (stateFilePath as NSString).expandingTildeInPath
         let fileURL = URL(fileURLWithPath: expanded)
+        let modificationDate = (try? FileManager.default.attributesOfItem(atPath: expanded))?[.modificationDate] as? Date
+
+        if let cachedState, modificationDate == cachedModificationDate {
+            return cachedState
+        }
 
         if FileManager.default.fileExists(atPath: expanded),
            let data = try? Data(contentsOf: fileURL) {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if let state = try? decoder.decode(SessionState.self, from: data) {
+                cachedState = state
+                cachedModificationDate = modificationDate
                 return state
             }
         }
@@ -324,6 +333,10 @@ public final class SessionManager: @unchecked Sendable {
         // 2. Mirror to UserDefaults for instant availability
         UserDefaults.standard.set(state.mode.rawValue, forKey: userDefaultsKey)
         UserDefaults.standard.synchronize()
+        // persistState is only reached from switchTo(), which already holds
+        // `lock`; update the cache directly instead of re-entering NSLock.
+        cachedState = state
+        cachedModificationDate = (try? FileManager.default.attributesOfItem(atPath: expanded))?[.modificationDate] as? Date
 
         return fileSaved
     }

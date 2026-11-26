@@ -378,6 +378,12 @@ public final class WindowDetector: @unchecked Sendable {
         }
         guard let validPID = appPID, validPID > 0 else { return nil }
 
+        // Remember the owner even when the caller supplied the PID directly, so
+        // invalidateApplication(pid:) can later evict this AX element.
+        lock.lock()
+        pidCache[windowID] = validPID
+        lock.unlock()
+
         let appElement = AXUIElementCreateApplication(validPID)
         AXUIElementSetMessagingTimeout(appElement, Float(timeout))
         var windowsVal: AnyObject?
@@ -620,12 +626,25 @@ public final class WindowDetector: @unchecked Sendable {
 
     /// Determines whether a window is in native macOS fullscreen via SkyLight tags or Accessibility AXFullScreen attribute.
     @MainActor
-    public func isWindowNativeFullscreen(windowID: CGWindowID, pid: pid_t? = nil) -> Bool {
+    public func isWindowNativeFullscreen(
+        windowID: CGWindowID,
+        pid: pid_t? = nil,
+        displayBounds: [CGRect]? = nil
+    ) -> Bool {
         if let tags = SkyLightBridge.shared.getWindowTags(windowID: windowID) {
             if WindowTags(rawValue: tags.tag0).contains(.fullScreen) {
                 return true
             }
         }
+
+        // A native fullscreen window always covers one whole display. Check the
+        // cheap geometry first and only pay for an AX round-trip when the
+        // WindowServer did not give us bounds.
+        if let wb = SkyLightBridge.shared.getWindowBounds(windowID: windowID) ?? getWindowBounds(windowID: windowID, pid: pid) {
+            let bounds = displayBounds ?? activeDisplayBounds()
+            return isFullscreenFrame(wb, displayBounds: bounds)
+        }
+
         if let winElem = getWindowAXElement(windowID: windowID, pid: pid) {
             var fsVal: AnyObject?
             let err = AXUIElementCopyAttributeValue(winElem, "AXFullScreen" as CFString, &fsVal)
@@ -641,19 +660,21 @@ public final class WindowDetector: @unchecked Sendable {
                 }
             }
         }
-        if let wb = SkyLightBridge.shared.getWindowBounds(windowID: windowID) ?? getWindowBounds(windowID: windowID, pid: pid) {
-            var count: UInt32 = 0
-            if CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 {
-                var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
-                if CGGetActiveDisplayList(count, &displays, &count) == .success {
-                    let bounds = displays.prefix(Int(count)).map(CGDisplayBounds)
-                    if isFullscreenFrame(wb, displayBounds: bounds) {
-                        return true
-                    }
-                }
-            }
-        }
         return false
+    }
+
+    /// Snapshot of all active display bounds, reusable across a batch of
+    /// per-window fullscreen checks.
+    public func activeDisplayBounds() -> [CGRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            return []
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displays, &count) == .success else {
+            return []
+        }
+        return displays.prefix(Int(count)).map(CGDisplayBounds)
     }
 
     /// Tests a window frame against CoreGraphics display bounds, including
@@ -768,6 +789,13 @@ public final class WindowDetector: @unchecked Sendable {
     /// Retrieves the current bounding rect for a window ID via AX, SkyLight, or WindowServer list fallback.
     /// Operates reliably whether the window is placed on screen or parked at a hidden anchor.
     public func getWindowBounds(windowID: CGWindowID, pid: pid_t? = nil) -> CGRect? {
+        // SkyLight answers from the WindowServer without a cross-process
+        // round-trip. Layout reconciliation calls this once per window, so the
+        // cheap path has to come first.
+        if let slsBounds = SkyLightBridge.shared.getWindowBounds(windowID: windowID),
+           slsBounds.width > 0, slsBounds.height > 0 {
+            return slsBounds
+        }
         if let winElem = getWindowAXElement(windowID: windowID, pid: pid) {
             var pt = CGPoint.zero
             var sz = CGSize.zero
@@ -788,9 +816,6 @@ public final class WindowDetector: @unchecked Sendable {
             if sz.width > 0 && sz.height > 0 {
                 return CGRect(origin: pt, size: sz)
             }
-        }
-        if let slsBounds = SkyLightBridge.shared.getWindowBounds(windowID: windowID) {
-            return slsBounds
         }
         guard let windowList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
@@ -901,13 +926,10 @@ public final class WindowDetector: @unchecked Sendable {
 
             guard rect.width >= 100 && rect.height >= 100 else { continue }
             guard !HiddenWindowPlacement.isParkedOrHidden(rect) else { continue }
+            if let screenBounds, !rect.intersects(screenBounds) { continue }
             let axTimeout: TimeInterval = pendingWindowIDs.contains(wid) ? 0.120 : 0.050
             guard minimizedState(windowID: wid, pid: pid, timeout: axTimeout) != .minimized else { continue }
             guard isStandardWindow(windowID: wid, pid: pid, timeout: axTimeout) else { continue }
-
-            if let screen = screenBounds {
-                guard rect.intersects(screen) else { continue }
-            }
 
             let appkitFrame = convertToAppKitFrame(cgRect: rect)
             let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""

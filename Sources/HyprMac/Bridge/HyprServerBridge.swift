@@ -346,6 +346,11 @@ public final class HyprServerBridge: @unchecked Sendable {
     private let log = OSLog(subsystem: "com.hyprmac.server-bridge", category: "ipc")
     private let queue = DispatchQueue(label: "com.hyprmac.server-bridge.ipc")
     private let queueKey = DispatchSpecificKey<Void>()
+    private let transformQueue = DispatchQueue(label: "com.hyprmac.server-bridge.transforms", qos: .userInteractive)
+    private let transformQueueKey = DispatchSpecificKey<Void>()
+    private let transformStateLock = NSLock()
+    private var pendingWorkspaceTransform: [(windowID: CGWindowID, transform: CGAffineTransform, alpha: Float)]?
+    private var transformSendInFlight = false
 
     private var shmFD: Int32 = -1
     private var shmBase: UnsafeMutableRawPointer? = nil
@@ -455,6 +460,7 @@ public final class HyprServerBridge: @unchecked Sendable {
         self.shmPath = shmPath
         self.socketPath = socketPath
         self.queue.setSpecific(key: queueKey, value: ())
+        self.transformQueue.setSpecific(key: transformQueueKey, value: ())
         self.authToken = HyprServerBridge.loadAuthToken()
     }
 
@@ -1186,6 +1192,11 @@ public final class HyprServerBridge: @unchecked Sendable {
     /// Apply GPU-accelerated workspace transforms (2x2 matrix, translation, opacity) in SkyLight WindowServer
     @discardableResult
     public func setWorkspaceTransform(entries: [(windowID: CGWindowID, transform: CGAffineTransform, alpha: Float)]) -> Bool {
+        cancelPendingWorkspaceTransforms()
+        return sendWorkspaceTransformNow(entries: entries)
+    }
+
+    private func sendWorkspaceTransformNow(entries: [(windowID: CGWindowID, transform: CGAffineTransform, alpha: Float)]) -> Bool {
         guard !entries.isEmpty else { return true }
 
         var overallSuccess = true
@@ -1236,6 +1247,56 @@ public final class HyprServerBridge: @unchecked Sendable {
         }
 
         return overallSuccess
+    }
+
+    /// Drops frames that have not been sent yet and waits for the in-flight
+    /// request, so a following reset cannot be overtaken by stale transforms.
+    public func cancelPendingWorkspaceTransforms() {
+        transformStateLock.lock()
+        pendingWorkspaceTransform = nil
+        transformStateLock.unlock()
+
+        if DispatchQueue.getSpecific(key: transformQueueKey) == nil {
+            transformQueue.sync {}
+        }
+    }
+
+    /// Frame-streaming variant: never blocks the caller. Intermediate frames
+    /// are dropped so a slow WindowServer cannot stall the display link; the
+    /// most recent transform always wins.
+    public func setWorkspaceTransformAsync(entries: [(windowID: CGWindowID, transform: CGAffineTransform, alpha: Float)]) {
+        guard !entries.isEmpty else { return }
+        // Buffering visual frames for a hook that is not connected only grows
+        // the command ring with states nobody will ever see.
+        guard isAvailable else { return }
+        transformStateLock.lock()
+        pendingWorkspaceTransform = entries
+        let shouldStart = !transformSendInFlight
+        transformSendInFlight = true
+        transformStateLock.unlock()
+
+        guard shouldStart else { return }
+        transformQueue.async { [weak self] in
+            self?.drainWorkspaceTransforms()
+        }
+    }
+
+    private func drainWorkspaceTransforms() {
+        while true {
+            transformStateLock.lock()
+            let entries = pendingWorkspaceTransform
+            pendingWorkspaceTransform = nil
+            if entries == nil {
+                transformSendInFlight = false
+                transformStateLock.unlock()
+                return
+            }
+            transformStateLock.unlock()
+
+            if let entries {
+                _ = sendWorkspaceTransformNow(entries: entries)
+            }
+        }
     }
 
     /// Reset workspace transforms and alpha to identity for given window IDs

@@ -17,7 +17,7 @@ public final class NotificationCenterManager {
     }
 
     public var drawer: NotificationCenterDrawer? {
-        NotificationCenterDrawer.shared
+        NotificationCenterDrawer.sharedIfLoaded
     }
     public private(set) var toastManager: NotificationToastManager = .shared
     public var onStateChange: (@MainActor () -> Void)?

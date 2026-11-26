@@ -29,6 +29,10 @@ public final class ShellCommandCoordinator {
         } else {
             let win = WallpaperGalleryWindow(initialQuery: nil, synchronousLoad: false)
             self.activeGalleryWindow = win
+            win.onClose = { [weak self, weak win] in
+                guard let self, self.activeGalleryWindow === win else { return }
+                self.activeGalleryWindow = nil
+            }
             win.showGallery()
         }
     }
@@ -39,6 +43,10 @@ public final class ShellCommandCoordinator {
         } else {
             let win = RofiWindow()
             self.activeRofiWindow = win
+            win.onClose = { [weak self, weak win] in
+                guard let self, self.activeRofiWindow === win else { return }
+                self.activeRofiWindow = nil
+            }
             win.showLauncher()
         }
     }
@@ -49,6 +57,10 @@ public final class ShellCommandCoordinator {
         } else {
             let win = WlogoutWindow()
             self.activeWlogoutWindow = win
+            win.onClose = { [weak self, weak win] in
+                guard let self, self.activeWlogoutWindow === win else { return }
+                self.activeWlogoutWindow = nil
+            }
             win.showMenu()
         }
     }

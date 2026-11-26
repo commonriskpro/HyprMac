@@ -35,7 +35,11 @@ public struct AppItem: @unchecked Sendable, Identifiable, Equatable, Hashable {
 public final class AppScanner: @unchecked Sendable {
     public static let shared = AppScanner()
 
-    nonisolated(unsafe) private static let iconCache = NSCache<NSString, NSImage>()
+    nonisolated(unsafe) private static let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
 
     public static func cachedIcon(for path: String) -> NSImage {
         if let img = iconCache.object(forKey: path as NSString) {
@@ -59,6 +63,15 @@ public final class AppScanner: @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = self?.scan(forceRefresh: false)
         }
+    }
+
+    /// Returns the current cache without triggering a filesystem scan.
+    public func cachedAppsSnapshot() -> [AppItem]? {
+        // Never block the launcher's first frame while the preload pass is
+        // still walking /Applications.
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        return cachedApps.isEmpty ? nil : cachedApps
     }
 
     /// Scans applications from standard system and user directories.

@@ -521,7 +521,7 @@ public final class AnimationEngine {
             for entry in initialEntries {
                 skyLight.setWindowAlpha(windowID: entry.windowID, alpha: entry.alpha)
             }
-            HyprServerBridge.shared.setWorkspaceTransform(entries: initialEntries)
+            HyprServerBridge.shared.setWorkspaceTransformAsync(entries: initialEntries)
         }
 
         let animation = ActiveWorkspaceAnimation(
@@ -758,7 +758,7 @@ public final class AnimationEngine {
                         skyLight.setWindowAlpha(windowID: entry.windowID, alpha: entry.alpha)
                     }
 
-                    HyprServerBridge.shared.setWorkspaceTransform(entries: entries)
+                    HyprServerBridge.shared.setWorkspaceTransformAsync(entries: entries)
                 }
             }
         }
@@ -861,7 +861,7 @@ public final class AnimationEngine {
         }
 
         if HyprServerBridge.shared.isAvailable && !windowTransformEntries.isEmpty {
-            HyprServerBridge.shared.setWorkspaceTransform(entries: windowTransformEntries)
+            HyprServerBridge.shared.setWorkspaceTransformAsync(entries: windowTransformEntries)
         }
 
         // Finalize completed animations

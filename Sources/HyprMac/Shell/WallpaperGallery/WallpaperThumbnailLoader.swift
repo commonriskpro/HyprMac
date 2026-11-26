@@ -186,8 +186,11 @@ public final class WallpaperThumbnailLoader: @unchecked Sendable {
         let diskPath = persistentDiskCachePath(for: path, targetSize: targetSize)
         if FileManager.default.fileExists(atPath: diskPath),
            let diskImage = NSImage(contentsOfFile: diskPath) {
-            let cost = Int(targetSize.width * targetSize.height * 4)
-            memoryCache.setObject(diskImage, forKey: cacheKey as NSString, cost: max(cost, 1))
+            memoryCache.setObject(
+                diskImage,
+                forKey: cacheKey as NSString,
+                cost: byteCost(of: diskImage)
+            )
             finishRequest(cacheKey: cacheKey, image: diskImage)
             return
         }
@@ -229,11 +232,24 @@ public final class WallpaperThumbnailLoader: @unchecked Sendable {
         saveToDiskCache(cgImage: cgThumb, at: diskPath)
 
         // 4. Store in memory cache with byte cost: width * height * 4
-        let cost = Int(targetSize.width * targetSize.height * 4)
-        memoryCache.setObject(thumbImage, forKey: cacheKey as NSString, cost: max(cost, 1))
+        memoryCache.setObject(
+            thumbImage,
+            forKey: cacheKey as NSString,
+            cost: max(Int(cgThumb.width * cgThumb.height * 4), 1)
+        )
 
         // 5. Deliver result to callbacks
         finishRequest(cacheKey: cacheKey, image: thumbImage)
+    }
+
+    /// NSCache evicts by cost, so charge the decoded pixel buffer rather than
+    /// the point size. Retina thumbnails are decoded at 2x and cost 4x the
+    /// point-area estimate.
+    private func byteCost(of image: NSImage) -> Int {
+        if let rep = image.representations.max(by: { $0.pixelsWide < $1.pixelsWide }) {
+            return max(rep.pixelsWide * rep.pixelsHigh * 4, 1)
+        }
+        return max(Int(image.size.width * image.size.height * 4), 1)
     }
 
     private func finishRequest(cacheKey: String, image: NSImage?) {

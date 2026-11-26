@@ -91,6 +91,37 @@ static BOOL is_standard_window(NSWindow *window) {
     return YES;
 }
 
+// The Chromium caption-slot patch scans executable segments, which is only
+// useful for the apps that actually embed Chromium's layout constants.
+static BOOL is_chromium_family_app(void) {
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+    if (!bundleID) return NO;
+    static NSString * const prefixes[] = {
+        @"com.google.Chrome",
+        @"com.microsoft.edgemac",
+        @"com.brave.Browser",
+        @"com.vivaldi.Vivaldi",
+        @"org.chromium.Chromium",
+        @"com.github.Electron",
+        @"com.electron",
+        nil
+    };
+    for (int i = 0; prefixes[i]; i++) {
+        if ([bundleID hasPrefix:prefixes[i]]) return YES;
+    }
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (strstr(name, "Electron Framework") ||
+            strstr(name, "Chromium Embedded Framework") ||
+            strstr(name, "Google Chrome Framework")) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL is_finder(void) {
     static int s_is_finder = -1;
     if (s_is_finder < 0) {
@@ -141,6 +172,7 @@ static void hide_traffic_lights_in_view(NSView *view) {
 }
 
 static const char *kHyprWindowStrippedKey = "kHyprWindowStrippedKey";
+static const char *kHyprWindowIgnoredKey = "kHyprWindowIgnoredKey";
 static const char *kHyprZenDrawerKey = "kHyprZenDrawerKey";
 
 @class HyprZenDrawer;
@@ -263,12 +295,17 @@ static void hypr_scan_image_for_caption_rect(const struct mach_header *rawHeader
                     // it as the anchor and verify the full block afterwards.
                     const uint8_t anchor[4] = {0x00, 0x00, 0x7C, 0x42};
                     size_t limit = size - sizeof(kHyprChromiumModernCaptionRect);
-                    for (size_t offset = 0; offset <= limit; offset++) {
+                    const uint8_t *scan = base + 2 * sizeof(float);
+                    const uint8_t *scanEnd = base + limit + 2 * sizeof(float);
+                    while (scan < scanEnd && (scan = memchr(scan, 0x42, (size_t)(scanEnd - scan)))) {
+                        size_t offset = (size_t)(scan - base) - 2 * sizeof(float);
                         if (memcmp(base + offset + 2 * sizeof(float), anchor, sizeof(anchor)) != 0) {
+                            scan++;
                             continue;
                         }
                         if (memcmp(base + offset, kHyprChromiumModernCaptionRect,
                                    sizeof(kHyprChromiumModernCaptionRect)) != 0) {
+                            scan++;
                             continue;
                         }
                         hypr_patch_caption_rect_width(base + offset);
@@ -285,6 +322,7 @@ static void hypr_scan_image_for_caption_rect(const struct mach_header *rawHeader
                                 hypr_patch_caption_rect_width(base + legacyOffset);
                             }
                         }
+                        scan++;
                     }
                 }
             }
@@ -299,6 +337,9 @@ static void hypr_relayout_windows_for_caption_slot(void);
 static void hypr_release_app_caption_slot(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        if (!is_chromium_family_app()) {
+            return;
+        }
         // Helper processes never own a window, so there is nothing to release
         // for them and the scan would be pure overhead.
         NSString *executable = [[NSBundle mainBundle] executablePath];
@@ -1050,7 +1091,7 @@ static CGFloat hypr_find_accessory_height(NSView *view) {
                 matches = YES;
             }
             if (matches) {
-                objc_setAssociatedObject(view, kHyprCachedAccessoryViewKey, sub, OBJC_ASSOCIATION_ASSIGN);
+                objc_setAssociatedObject(view, kHyprCachedAccessoryViewKey, sub, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!sub.isHidden && sub.frame.size.height > 0.0) {
                     return sub.frame.size.height;
                 }
@@ -2598,8 +2639,18 @@ static void hypr_install_hooks_on_main(void) {
             id obj = note.object;
             if ([obj isKindOfClass:[NSWindow class]]) {
                 NSWindow *win = (NSWindow *)obj;
+                if ([objc_getAssociatedObject(win, kHyprWindowIgnoredKey) boolValue]) {
+                    return;
+                }
                 if (![objc_getAssociatedObject(win, kHyprWindowStrippedKey) boolValue]) {
-                    strip_window_decorations(win);
+                    if (is_standard_window(win)) {
+                        strip_window_decorations(win);
+                    } else if (win.isVisible && win.styleMask != 0) {
+                        // Panels, popovers and utility windows never become
+                        // standard; remember the verdict instead of probing
+                        // them on every single layout pass.
+                        objc_setAssociatedObject(win, kHyprWindowIgnoredKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    }
                 } else if ((is_finder() || is_safari()) && !hypr_get_drawer(win)) {
                     ensure_zen_drawer_attached(win);
                 }

@@ -63,6 +63,23 @@ public final class SkyLightBridge: @unchecked Sendable {
         lastAppliedAlphas.removeAll()
     }
 
+    public var trackingEntryCount: Int {
+        trackingLock.lock()
+        defer { trackingLock.unlock() }
+        return max(lastAppliedTransforms.count, lastAppliedAlphas.count)
+    }
+
+    /// Drops tracking entries for windows that no longer exist in the
+    /// WindowServer. Called after reconciliation so the dictionaries cannot
+    /// grow for the full lifetime of the daemon.
+    public func pruneTracking(aliveWindowIDs: Set<CGWindowID>? = nil) {
+        let alive = aliveWindowIDs ?? WindowDetector.shared.getAllAliveWindowIDs()
+        trackingLock.lock()
+        defer { trackingLock.unlock() }
+        lastAppliedTransforms = lastAppliedTransforms.filter { alive.contains($0.key) }
+        lastAppliedAlphas = lastAppliedAlphas.filter { alive.contains($0.key) }
+    }
+
     private typealias SLSMainConnectionIDFunc = @convention(c) () -> CGSConnectionID
     private typealias SLSSetWindowTagsFunc = @convention(c) (CGSConnectionID, CGWindowID, UnsafePointer<UInt32>, Int) -> CGError
     private typealias SLSClearWindowTagsFunc = @convention(c) (CGSConnectionID, CGWindowID, UnsafePointer<UInt32>, Int) -> CGError
@@ -82,6 +99,7 @@ public final class SkyLightBridge: @unchecked Sendable {
     private typealias SLSTransactionCreateFunc = @convention(c) (CGSConnectionID) -> SLSTransactionRef?
     private typealias SLSTransactionSetWindowTransformFunc = @convention(c) (SLSTransactionRef, CGWindowID, Int32, Int32, UnsafePointer<CGAffineTransform>) -> Void
     private typealias SLSTransactionCommitFunc = @convention(c) (SLSTransactionRef, Int32) -> CGError
+    private typealias SLSTransactionReleaseFunc = @convention(c) (SLSTransactionRef) -> Void
     private typealias SLSSetMenuBarSystemOverrideAlphaFunc = @convention(c) (CGSConnectionID, Int32, Float) -> CGError
     private typealias SLSSetMenuBarVisibilityOverrideOnDisplayFunc = @convention(c) (CGSConnectionID, UInt32, Bool) -> CGError
     private typealias SLSInterruptMenuBarRevealFunc = @convention(c) (CGSConnectionID, Int32) -> CGError
@@ -109,6 +127,7 @@ public final class SkyLightBridge: @unchecked Sendable {
     private let _transactionCreate: SLSTransactionCreateFunc?
     private let _transactionSetWindowTransform: SLSTransactionSetWindowTransformFunc?
     private let _transactionCommit: SLSTransactionCommitFunc?
+    private let _transactionRelease: SLSTransactionReleaseFunc?
     private let _setMenuBarSystemOverrideAlpha: SLSSetMenuBarSystemOverrideAlphaFunc?
     private let _setMenuBarVisibilityOverrideOnDisplay: SLSSetMenuBarVisibilityOverrideOnDisplayFunc?
     private let _interruptMenuBarReveal: SLSInterruptMenuBarRevealFunc?
@@ -153,6 +172,7 @@ public final class SkyLightBridge: @unchecked Sendable {
         self._transactionCreate = resolve(["SLSTransactionCreate", "CGSTransactionCreate"])
         self._transactionSetWindowTransform = resolve(["SLSTransactionSetWindowTransform", "CGSTransactionSetWindowTransform"])
         self._transactionCommit = resolve(["SLSTransactionCommit", "CGSTransactionCommit"])
+        self._transactionRelease = resolve(["SLSTransactionRelease", "CGSTransactionRelease"])
         self._setMenuBarSystemOverrideAlpha = resolve(["SLSSetMenuBarSystemOverrideAlpha", "CGSSetMenuBarSystemOverrideAlpha"])
         self._setMenuBarVisibilityOverrideOnDisplay = resolve(["SLSSetMenuBarVisibilityOverrideOnDisplay", "CGSSetMenuBarVisibilityOverrideOnDisplay"])
         self._interruptMenuBarReveal = resolve(["SLSInterruptMenuBarReveal", "CGSInterruptMenuBarReveal"])
@@ -346,9 +366,23 @@ public final class SkyLightBridge: @unchecked Sendable {
 
     @discardableResult
     public func transactionCommit(transaction: SLSTransactionRef, sync: Bool = false) -> Bool {
-        guard let fn = _transactionCommit else { return false }
+        guard let fn = _transactionCommit else {
+            releaseTransaction(transaction)
+            return false
+        }
         _ = fn(transaction, sync ? 1 : 0)
+        releaseTransaction(transaction)
         return true
+    }
+
+    private func releaseTransaction(_ transaction: SLSTransactionRef) {
+        if let release = _transactionRelease {
+            release(transaction)
+        } else {
+            // SLSTransactionCreate returns a +1 CF object (the native hook
+            // already balances it with CFRelease).
+            Unmanaged<CFTypeRef>.fromOpaque(transaction).release()
+        }
     }
 
     // MARK: - Native macOS Menubar Overlay Suppression
@@ -364,6 +398,7 @@ public final class SkyLightBridge: @unchecked Sendable {
            let transaction = create(cid) {
             _ = setReveal(transaction, suppressed ? 0.0 : 1.0)
             _ = commit(transaction, 0)
+            releaseTransaction(transaction)
         }
 
         _ = _setMenuBarSystemOverrideAlpha?(cid, 0, suppressed ? 0.0 : 1.0)

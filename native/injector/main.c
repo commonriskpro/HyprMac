@@ -582,6 +582,7 @@ static int load_library_into_process(pid_t target_pid, const char *dylib_path, i
     vm_size_t stack_size = 16 * 1024;
     thread_act_array_t suspended_threads = NULL;
     mach_msg_type_number_t suspended_count = 0;
+    thread_act_t thread = MACH_PORT_NULL;
 
     /* 1. Acquire task port */
     mach_port_t task = MACH_PORT_NULL;
@@ -748,8 +749,6 @@ static int load_library_into_process(pid_t target_pid, const char *dylib_path, i
         remote_stack + (stack_size / 2));
 
     /* 8. Create thread, convert state */
-    thread_act_t thread = MACH_PORT_NULL;
-
     kr = thread_create(task, &thread);
     if (kr != KERN_SUCCESS) {
         LOG_ERR("thread_create failed: %s", mach_error_string(kr));
@@ -772,6 +771,8 @@ static int load_library_into_process(pid_t target_pid, const char *dylib_path, i
 
     if ((os_major == 14 && os_minor >= 4) || os_major >= 15) {
         thread_terminate(thread);
+        mach_port_deallocate(mach_task_self(), thread);
+        thread = MACH_PORT_NULL;
         {
             thread_act_array_t pre_threads;
             mach_msg_type_number_t pre_count = 0;
@@ -872,6 +873,8 @@ static int load_library_into_process(pid_t target_pid, const char *dylib_path, i
 
     /* 11. Terminate the spinning stage 1 thread */
     thread_terminate(thread);
+    mach_port_deallocate(mach_task_self(), thread);
+    thread = MACH_PORT_NULL;
 
     if (suspend_threads && suspended_threads) {
         for (mach_msg_type_number_t i = 0; i < suspended_count; i++) {
@@ -1119,6 +1122,10 @@ static int load_library_into_process(pid_t target_pid, const char *dylib_path, i
     return hook_ready ? 0 : -1;
 
 fail:
+    if (thread != MACH_PORT_NULL) {
+        thread_terminate(thread);
+        mach_port_deallocate(mach_task_self(), thread);
+    }
     if (suspend_threads && suspended_threads) {
         for (mach_msg_type_number_t i = 0; i < suspended_count; i++) {
             thread_resume(suspended_threads[i]);

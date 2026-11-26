@@ -50,7 +50,6 @@ public final class AXEventObserver: @unchecked Sendable {
             kAXWindowZoomedNotification as CFString,
             kAXFocusedWindowChangedNotification as CFString,
             kAXMainWindowChangedNotification as CFString,
-            kAXFocusedUIElementChangedNotification as CFString,
             kAXTitleChangedNotification as CFString,
             kAXWindowMiniaturizedNotification as CFString,
             kAXWindowDeminiaturizedNotification as CFString

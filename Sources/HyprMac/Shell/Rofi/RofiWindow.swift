@@ -573,7 +573,19 @@ public final class RofiWindow: NSPanel, NSTextFieldDelegate {
         HyprTheme.shared.reload()
         setupHierarchy()
 
-        allApps = AppScanner.shared.scan()
+        if let cachedApps = AppScanner.shared.cachedAppsSnapshot() {
+            allApps = cachedApps
+        } else {
+            allApps = []
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let scanned = AppScanner.shared.scan()
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.allApps = scanned
+                    self.applyFilter(query: self.searchField.stringValue)
+                }
+            }
+        }
         let query = initialQuery ?? ""
         searchField.stringValue = query
         searchField.delegate = self

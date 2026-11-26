@@ -351,6 +351,8 @@ typedef struct {
     uint32_t color_active;
     uint32_t color_inactive;
     bool     is_focused;
+    uint32_t drawn_color;
+    bool     drawn_valid;
     uint32_t border_wid;    // CGS window ID of border overlay (0 = none)
 } HyprManagedWindow;
 
@@ -560,7 +562,9 @@ static void create_or_update_border_overlay(CGSConnectionID cid, uint32_t wid) {
     uint32_t border_wid = win->border_wid;
     bool is_focused = win->is_focused;
     uint32_t color = is_focused ? win->color_active : win->color_inactive;
+    bool needs_redraw = border_wid == 0 || !win->drawn_valid || win->drawn_color != color;
     os_unfair_lock_unlock(&g_state_lock);
+    bool recreated = false;
 
     CGSConnectionID conn = cid ? cid : _CGSDefaultConnection();
 
@@ -602,6 +606,7 @@ static void create_or_update_border_overlay(CGSConnectionID cid, uint32_t wid) {
             destroy_border_overlay_wid(conn, border_wid, wid);
             uint32_t old_bwid = border_wid;
             border_wid = 0;
+            recreated = true;
             os_unfair_lock_lock(&g_state_lock);
             HyprManagedWindow *w = managed_window_find(wid);
             if (w && w->border_wid == old_bwid) {
@@ -667,7 +672,16 @@ static void create_or_update_border_overlay(CGSConnectionID cid, uint32_t wid) {
         CGSOrderWindow(conn, border_wid, -1 /* kCGSOrderBelow */, wid);
     }
 
-    draw_border_fill(conn, border_wid, borderBounds.size, color);
+    if (needs_redraw || recreated) {
+        draw_border_fill(conn, border_wid, borderBounds.size, color);
+        os_unfair_lock_lock(&g_state_lock);
+        HyprManagedWindow *w = managed_window_find(wid);
+        if (w && w->border_wid == border_wid) {
+            w->drawn_color = color;
+            w->drawn_valid = true;
+        }
+        os_unfair_lock_unlock(&g_state_lock);
+    }
 }
 
 static HyprManagedWindow *managed_window_find(uint32_t wid) {

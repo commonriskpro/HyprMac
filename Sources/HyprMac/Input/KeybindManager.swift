@@ -868,6 +868,7 @@ public final class KeybindManager: @unchecked Sendable {
 
                 // For window close (Alt+W / Cmd+W):
                 let appElement = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appElement, 0.05)
                 var closed = false
 
                 func isButtonActionable(_ btn: AXUIElement) -> Bool {
@@ -1009,6 +1010,7 @@ public final class KeybindManager: @unchecked Sendable {
                 var minimized = WindowDetector.shared.setWindowMinimized(windowID: wid, minimized: true, pid: info.processID)
                 if !minimized {
                     let appElement = AXUIElementCreateApplication(info.processID)
+                    AXUIElementSetMessagingTimeout(appElement, 0.05)
                     var winVal: AnyObject?
                     if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winVal) == .success,
                        let win = winVal {
@@ -1350,6 +1352,7 @@ public final class KeybindManager: @unchecked Sendable {
 
         // 2. Raise window via Accessibility APIs
         let appElement = AXUIElementCreateApplication(target.processID)
+        AXUIElementSetMessagingTimeout(appElement, 0.05)
         var windowsVal: AnyObject?
         if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsVal) == .success,
            let axWindows = windowsVal as? [AXUIElement] {

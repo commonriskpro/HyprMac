@@ -9,6 +9,7 @@ final class TransitionTracker: @unchecked Sendable {
 final class NotificationTokenHolder: @unchecked Sendable {
     var token: (any NSObjectProtocol)?
     var activeSpaceToken: (any NSObjectProtocol)?
+    var wakeToken: (any NSObjectProtocol)?
 }
 
 final class MouseStateHolder: @unchecked Sendable {
@@ -38,6 +39,7 @@ public final class CompositorDaemon {
 
     private let transitionTracker = TransitionTracker()
     private let activationObserverHolder = NotificationTokenHolder()
+    private var fullscreenSyncScheduled = false
     private let mouseState = MouseStateHolder()
     private var screenParamsObserver: (any NSObjectProtocol)?
 
@@ -529,6 +531,7 @@ public final class CompositorDaemon {
 
         // 3d. Hyprland-identical window animation subsystem
         animationEngine.config = config
+        AppScanner.shared.preloadAsync()
 
         workspaceManager.onWorkspaceChange = { [weak self] _ in
             guard let self = self else { return }
@@ -962,6 +965,22 @@ public final class CompositorDaemon {
                 self?.syncBarFullscreenState()
             }
         }
+
+        activationObserverHolder.wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // CGEvent taps are frequently disabled across sleep, and AX
+                // observers can go stale after the process list changes.
+                _ = self.keyManager.restartTap()
+                AXProcessObserverPool.shared.stop()
+                AXProcessObserverPool.shared.start()
+                self.reconcileWindows(forceRetile: false)
+            }
+        }
     }
 
     private func handleApplicationActivated(pid activatedPid: pid_t?, bundleId: String?, localizedName: String?) {
@@ -1324,40 +1343,24 @@ public final class CompositorDaemon {
                 self.updateFocusAndBorders(forceUpdate: false)
             }
         }
-        axPool.onFocusedWindowChanged = { [weak self] _ in
-            guard let self = self else { return }
-            if let focused = WindowDetector.shared.getFocusedWindow(),
-               !self.workspaceManager.isTiled(
-                    focused.windowID,
-                    on: self.displayID(for: focused.windowID)
-               ),
-               !self.keyManager.isFloating(windowID: focused.windowID),
-               !self.isBarWindow(focused.windowID) {
-                self.reconcileWindows(
-                    forceRetile: false,
-                    on: self.displayID(for: focused.windowID)
-                )
-            } else {
-                self.updateFocusAndBorders(forceUpdate: false)
-            }
-        }
-
         axPool.onTitleChangedWithWindow = { [weak self] pid, maybeWid in
-            self?.handleReactiveWindowEvent(pid: pid, maybeWid: maybeWid)
+            guard let self else { return }
+            self.handleReactiveWindowEvent(pid: pid, maybeWid: maybeWid)
+            if let focused = WindowDetector.shared.getFocusedWindow() {
+                self.applyWindowRules(
+                    wid: focused.windowID,
+                    pid: focused.processID,
+                    appName: focused.appName,
+                    bundleID: focused.bundleID,
+                    title: focused.title,
+                    bounds: focused.bounds,
+                    isNewWindow: false
+                )
+            }
+            self.updateFocusAndBorders(forceUpdate: false)
         }
         axPool.onMainWindowChanged = { [weak self] pid, maybeWid in
             self?.handleReactiveWindowEvent(pid: pid, maybeWid: maybeWid)
-        }
-        axPool.onFocusedUIElementChanged = { [weak self] pid, maybeWid in
-            self?.handleReactiveWindowEvent(pid: pid, maybeWid: maybeWid)
-        }
-
-        axPool.onTitleChanged = { [weak self] _ in
-            guard let self = self else { return }
-            if let focused = WindowDetector.shared.getFocusedWindow() {
-                self.applyWindowRules(wid: focused.windowID, pid: focused.processID, appName: focused.appName, bundleID: focused.bundleID, title: focused.title, bounds: focused.bounds, isNewWindow: false)
-            }
-            self.updateFocusAndBorders(forceUpdate: false)
         }
         axPool.onWindowMiniaturized = { [weak self] pid, maybeWid in
             guard let self = self else { return }
@@ -1634,11 +1637,27 @@ public final class CompositorDaemon {
         }
     }
 
+    /// Coalesces bursts of AX/space notifications into one fullscreen pass.
     private func syncBarFullscreenState() {
+        guard !fullscreenSyncScheduled else { return }
+        fullscreenSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.fullscreenSyncScheduled = false
+            self.performBarFullscreenSync()
+        }
+    }
+
+    private func performBarFullscreenSync() {
         guard !barRegistry.allBars.isEmpty else { return }
-        let focused = WindowDetector.shared.fastFocusedWindow() ?? WindowDetector.shared.getFocusedWindow()
+        let focused = WindowDetector.shared.fastFocusedWindow()
         let focusedDisplayID = focused.flatMap {
             workspaceManager.displayID(forWindowFrame: $0.bounds)
+        }
+        let aliveWindowIDs = WindowDetector.shared.getAllAliveWindowIDs()
+        let displayBounds = WindowDetector.shared.activeDisplayBounds()
+        if SkyLightBridge.shared.trackingEntryCount > 512 {
+            SkyLightBridge.shared.pruneTracking(aliveWindowIDs: aliveWindowIDs)
         }
 
         for displayID in workspaceManager.orderedDisplayIDs() {
@@ -1646,14 +1665,15 @@ public final class CompositorDaemon {
             let activeWindows = workspaceManager.windowOrder.filter {
                 workspaceManager.workspaceID(for: $0) == activeWorkspaceID &&
                 !workspaceManager.isMinimized($0) &&
-                WindowDetector.shared.isWindowAlive(windowID: $0)
+                aliveWindowIDs.contains($0)
             }
 
             var isActiveFullscreen = activeWindows.contains { wid in
                 keyManager.isFullscreen(windowID: wid) ||
                 WindowDetector.shared.isWindowNativeFullscreen(
                     windowID: wid,
-                    pid: workspaceManager.getPID(for: wid)
+                    pid: workspaceManager.getPID(for: wid),
+                    displayBounds: displayBounds
                 )
             }
 
@@ -1663,7 +1683,8 @@ public final class CompositorDaemon {
                !isBarWindow(focused.windowID) {
                 isActiveFullscreen = WindowDetector.shared.isWindowNativeFullscreen(
                     windowID: focused.windowID,
-                    pid: focused.processID
+                    pid: focused.processID,
+                    displayBounds: displayBounds
                 )
             }
 
@@ -1956,7 +1977,6 @@ public final class CompositorDaemon {
         }
 
         updateFocusAndBorders(forceUpdate: framesChanged)
-        syncBarFullscreenState()
     }
 
     nonisolated static func shouldDeferReconciliation(
@@ -1981,6 +2001,10 @@ public final class CompositorDaemon {
                 if let spaceToken = self.activationObserverHolder.activeSpaceToken {
                     NSWorkspace.shared.notificationCenter.removeObserver(spaceToken)
                     self.activationObserverHolder.activeSpaceToken = nil
+                }
+                if let wakeToken = self.activationObserverHolder.wakeToken {
+                    NSWorkspace.shared.notificationCenter.removeObserver(wakeToken)
+                    self.activationObserverHolder.wakeToken = nil
                 }
                 if let screenToken = self.screenParamsObserver {
                     NotificationCenter.default.removeObserver(screenToken)

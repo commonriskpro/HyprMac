@@ -5,7 +5,27 @@ import Foundation
 /// 350.0 pt width, Matugen glassmorphism, 10px rounded corners, 48x48 icons, DND, volume slider, clear-all.
 @MainActor
 public final class NotificationCenterDrawer: NSPanel {
-    public static let shared = NotificationCenterDrawer()
+    private static var sharedInstance: NotificationCenterDrawer?
+
+    public static var shared: NotificationCenterDrawer {
+        if let existing = sharedInstance {
+            return existing
+        }
+        let created = NotificationCenterDrawer()
+        sharedInstance = created
+        return created
+    }
+
+    /// Returns the drawer only when it has already been created, so background
+    /// notification updates do not allocate the full panel on first launch.
+    public static var sharedIfLoaded: NotificationCenterDrawer? {
+        sharedInstance
+    }
+
+    public static func applyThemeIfLoaded() {
+        sharedInstance?.applyTheme()
+    }
+
     public static let drawerWidth: CGFloat = 350.0
     public static let drawerMarginRight: CGFloat = 10.0
 
@@ -445,6 +465,7 @@ public final class NotificationCenterDrawer: NSPanel {
 
     /// Re-renders the list of notification cards from NotificationCenterManager history.
     public func reloadHistory() {
+        guard isOpen else { return }
         let items = NotificationCenterManager.shared.history
         emptyLabel.isHidden = !items.isEmpty
 
@@ -564,6 +585,7 @@ public final class NotificationCenterDrawer: NSPanel {
         }
         isOpen = true
 
+        applyTheme()
         reloadHistory()
         updateVolumeUI()
         reloadAudioDevices()

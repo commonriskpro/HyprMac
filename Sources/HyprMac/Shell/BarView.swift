@@ -55,7 +55,7 @@ public final class BarView: NSView {
             volumePopover?.applyTheme(barColors: barColors)
             calendarPopover?.applyTheme(barColors: barColors)
             wifiPopover?.applyTheme(barColors: barColors)
-            NotificationCenterDrawer.shared.applyTheme()
+            NotificationCenterDrawer.applyThemeIfLoaded()
         }
     }
 
@@ -590,7 +590,7 @@ public final class BarView: NSView {
         volumePopover?.applyTheme(barColors: barColors)
         calendarPopover?.applyTheme(barColors: barColors)
         wifiPopover?.applyTheme(barColors: barColors)
-        NotificationCenterDrawer.shared.applyTheme()
+        NotificationCenterDrawer.applyThemeIfLoaded()
     }
 
     // MARK: - Workspace Module
@@ -652,7 +652,10 @@ public final class BarView: NSView {
     // MARK: - Periodic Updates
 
     public func updateClock() {
-        clockLabel.stringValue = dateFormatter.string(from: Date())
+        let text = dateFormatter.string(from: Date())
+        if clockLabel.stringValue != text {
+            clockLabel.stringValue = text
+        }
     }
 
     public func updateBattery() {
@@ -672,8 +675,14 @@ public final class BarView: NSView {
     }
 
     public func applyHardware(cpu: Int, memory: Int) {
-        cpuLabel.stringValue = "󰍛  \(cpu)%"
-        memLabel.stringValue = "  \(memory)%"
+        let cpuText = "󰍛  \(cpu)%"
+        if cpuLabel.stringValue != cpuText {
+            cpuLabel.stringValue = cpuText
+        }
+        let memText = "  \(memory)%"
+        if memLabel.stringValue != memText {
+            memLabel.stringValue = memText
+        }
     }
 
     public func updateVolume() {

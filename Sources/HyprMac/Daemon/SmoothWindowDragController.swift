@@ -261,7 +261,7 @@ public final class SmoothWindowDragController: @unchecked Sendable {
         }
         skyLight.setWindowAlpha(windowID: windowID, alpha: alpha)
         if HyprServerBridge.shared.isAvailable {
-            _ = HyprServerBridge.shared.setWorkspaceTransform(
+            HyprServerBridge.shared.setWorkspaceTransformAsync(
                 entries: [(windowID: windowID, transform: transform, alpha: alpha)]
             )
         }
