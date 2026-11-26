@@ -40,6 +40,8 @@ public final class CompositorDaemon {
     private let transitionTracker = TransitionTracker()
     private let activationObserverHolder = NotificationTokenHolder()
     private var fullscreenSyncScheduled = false
+    private var lastBarFullscreenSync: TimeInterval = 0
+    private let barFullscreenSyncInterval: TimeInterval = 0.12
     private let mouseState = MouseStateHolder()
     private var screenParamsObserver: (any NSObjectProtocol)?
 
@@ -1641,9 +1643,12 @@ public final class CompositorDaemon {
     private func syncBarFullscreenState() {
         guard !fullscreenSyncScheduled else { return }
         fullscreenSyncScheduled = true
-        DispatchQueue.main.async { [weak self] in
+        let elapsed = ProcessInfo.processInfo.systemUptime - lastBarFullscreenSync
+        let delay = max(0, barFullscreenSyncInterval - elapsed)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             self.fullscreenSyncScheduled = false
+            self.lastBarFullscreenSync = ProcessInfo.processInfo.systemUptime
             self.performBarFullscreenSync()
         }
     }

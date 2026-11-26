@@ -86,6 +86,7 @@ public final class SessionManager: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedState: SessionState?
     private var cachedModificationDate: Date?
+    private var cachedAt: TimeInterval = 0
 
     public init(
         stateFilePath: String = "~/.config/hypr/session.json",
@@ -113,9 +114,16 @@ public final class SessionManager: @unchecked Sendable {
 
         let expanded = (stateFilePath as NSString).expandingTildeInPath
         let fileURL = URL(fileURLWithPath: expanded)
+
+        // Session changes are rare and getCurrentMode() is called from hot
+        // application/hotkey paths. Avoid a stat syscall on every call.
+        if let cachedState, ProcessInfo.processInfo.systemUptime - cachedAt < 0.5 {
+            return cachedState
+        }
         let modificationDate = (try? FileManager.default.attributesOfItem(atPath: expanded))?[.modificationDate] as? Date
 
         if let cachedState, modificationDate == cachedModificationDate {
+            cachedAt = ProcessInfo.processInfo.systemUptime
             return cachedState
         }
 
@@ -126,6 +134,7 @@ public final class SessionManager: @unchecked Sendable {
             if let state = try? decoder.decode(SessionState.self, from: data) {
                 cachedState = state
                 cachedModificationDate = modificationDate
+                cachedAt = ProcessInfo.processInfo.systemUptime
                 return state
             }
         }
@@ -337,6 +346,7 @@ public final class SessionManager: @unchecked Sendable {
         // `lock`; update the cache directly instead of re-entering NSLock.
         cachedState = state
         cachedModificationDate = (try? FileManager.default.attributesOfItem(atPath: expanded))?[.modificationDate] as? Date
+        cachedAt = ProcessInfo.processInfo.systemUptime
 
         return fileSaved
     }
