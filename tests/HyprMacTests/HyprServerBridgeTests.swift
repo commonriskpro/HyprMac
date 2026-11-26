@@ -183,4 +183,21 @@ final class HyprServerBridgeTests: XCTestCase {
         XCTAssertTrue(bridge.setupSharedMemory(path: path))
         XCTAssertTrue(bridge.isAvailable)
     }
+
+    func testWorkspaceTransformDoesNotBufferWhenHookIsNotReady() {
+        let path = "/tmp/hyprmac-nobuf-\(UUID().uuidString).shm"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let bridge = HyprServerBridge(shmPath: path, socketPath: "/tmp/hyprmac-test.sock")
+        XCTAssertTrue(bridge.setupSharedMemory(path: path))
+        XCTAssertFalse(bridge.isHookReady)
+
+        let entry = (windowID: CGWindowID(101), transform: CGAffineTransform.identity, alpha: Float(1.0))
+        XCTAssertFalse(bridge.setWorkspaceTransform(entries: [entry]))
+        XCTAssertEqual(bridge.pendingCommandCount, 0)
+
+        bridge.setWorkspaceTransformAsync(entries: [entry])
+        bridge.cancelPendingWorkspaceTransforms()
+        XCTAssertEqual(bridge.pendingCommandCount, 0)
+    }
 }

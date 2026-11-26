@@ -361,6 +361,8 @@ public final class HyprServerBridge: @unchecked Sendable {
 
     private var _isAvailable: Bool = false
     private var _cachedAvailability = false
+    private var lastVerifiedHookPid: UInt32 = 0
+    private var lastVerifiedHookPidTime: TimeInterval = 0
     private var authToken: Data?
     private var sequenceCounter: UInt32 = 0
     private var triggerFd: Int32 = -1
@@ -426,12 +428,22 @@ public final class HyprServerBridge: @unchecked Sendable {
         if let pPtr = hookPidPtr {
             let pid = atomicLoad(pPtr)
             if pid > 0 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if pid == lastVerifiedHookPid && (now - lastVerifiedHookPidTime) < 1.0 {
+                    return true
+                }
                 // WindowServer runs as _windowserver, so a plain existence probe
                 // from the desktop user returns EPERM for a live process.
                 if kill(pid_t(pid), 0) != 0 && errno != EPERM {
+                    lastVerifiedHookPid = 0
+                    lastVerifiedHookPidTime = 0
                     return false
                 }
+                lastVerifiedHookPid = pid
+                lastVerifiedHookPidTime = now
             } else {
+                lastVerifiedHookPid = 0
+                lastVerifiedHookPidTime = 0
                 return false
             }
         }
@@ -984,7 +996,8 @@ public final class HyprServerBridge: @unchecked Sendable {
         command: HyprCommand,
         windowId: UInt32,
         payload: Data,
-        commandName: String
+        commandName: String,
+        bufferIfUnavailable: Bool = true
     ) -> Bool {
         let message = buildMessage(command: command, windowId: windowId, payload: payload)
         let seq = sequence(of: message)
@@ -995,9 +1008,11 @@ public final class HyprServerBridge: @unchecked Sendable {
             }
 
             guard self.shmBase != nil && self.isHookReadyDirect() else {
-                self.ringBuffer.enqueue(message)
-                os_log(.default, log: self.log, "%{public}s buffered while hook not ready (wid: %u, queue size: %d)",
-                       commandName, windowId, self.ringBuffer.countValue)
+                if bufferIfUnavailable {
+                    self.ringBuffer.enqueue(message)
+                    os_log(.default, log: self.log, "%{public}s buffered while hook not ready (wid: %u, queue size: %d)",
+                           commandName, windowId, self.ringBuffer.countValue)
+                }
                 return false
             }
 
@@ -1022,9 +1037,16 @@ public final class HyprServerBridge: @unchecked Sendable {
                     }
                     return self.handleAckResponse(header: response.header, payload: response.payload, commandName: commandName)
                 } catch {
-                    os_log(.error, log: self.log, "%{public}s retry failed: %{public}@. Enqueuing in ring buffer.",
-                           commandName, error.localizedDescription)
-                    self.ringBuffer.enqueue(message)
+                    self.lastVerifiedHookPid = 0
+                    self.lastVerifiedHookPidTime = 0
+                    if bufferIfUnavailable {
+                        os_log(.error, log: self.log, "%{public}s retry failed: %{public}@. Enqueuing in ring buffer.",
+                               commandName, error.localizedDescription)
+                        self.ringBuffer.enqueue(message)
+                    } else {
+                        os_log(.default, log: self.log, "%{public}s retry failed: %{public}@. Dropping transient frame.",
+                               commandName, error.localizedDescription)
+                    }
                     return false
                 }
             }
@@ -1254,7 +1276,8 @@ public final class HyprServerBridge: @unchecked Sendable {
                 command: .setWorkspaceTransform,
                 windowId: 0,
                 payload: payload,
-                commandName: "setWorkspaceTransform"
+                commandName: "setWorkspaceTransform",
+                bufferIfUnavailable: false
             )
             if !ok {
                 overallSuccess = false

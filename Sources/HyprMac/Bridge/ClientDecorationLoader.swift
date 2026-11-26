@@ -257,11 +257,10 @@ public final class ClientDecorationLoader: @unchecked Sendable {
                 print("[HyprMac] Successfully attached client decoration stripper to " + appName + " (PID: " + String(pid) + ")")
                 fflush(stdout)
             } else {
+                // Keep pid in attachedPIDs until the app terminates so system/SIP-protected
+                // apps (e.g. Finder, Safari) are not retried on every focus change.
                 print("[HyprMac] Failed to attach client decoration stripper to " + appName + " (PID: " + String(pid) + ", exit " + String(proc.terminationStatus) + ")")
                 fflush(stdout)
-                self.lock.lock()
-                self.attachedPIDs.remove(pid)
-                self.lock.unlock()
             }
         }
 
@@ -270,9 +269,6 @@ public final class ClientDecorationLoader: @unchecked Sendable {
         } catch {
             print("[HyprMac] Error invoking hypr-inject for " + appName + " (PID: " + String(pid) + "): " + error.localizedDescription)
             fflush(stdout)
-            lock.lock()
-            attachedPIDs.remove(pid)
-            lock.unlock()
         }
     }
 
