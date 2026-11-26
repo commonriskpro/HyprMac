@@ -46,7 +46,7 @@ public final class VolumePopoverPanel: NSPanel {
     }
 
     public init(anchorFrame: NSRect, screen: NSScreen?) {
-        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let targetScreen = screen ?? NSScreen.screens.first
         let screenFrame = targetScreen?.frame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
 
         let initialHeight: CGFloat = 180.0

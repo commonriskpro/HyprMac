@@ -20,21 +20,6 @@ public final class BarView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let win = window {
-            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(handleWindowVisibilityChange),
-                name: NSWindow.didChangeOcclusionStateNotification,
-                object: win
-            )
-        }
-        if !isHidden && self.window?.isVisible != false {
-            updateHardware()
-        }
-    }
-
-    @objc private func handleWindowVisibilityChange() {
         if !isHidden && self.window?.isVisible != false {
             updateHardware()
         }
@@ -69,6 +54,7 @@ public final class BarView: NSView {
             musicCapsule.surfaceAlpha = capsuleAlpha
             volumePopover?.applyTheme(barColors: barColors)
             calendarPopover?.applyTheme(barColors: barColors)
+            wifiPopover?.applyTheme(barColors: barColors)
             NotificationCenterDrawer.shared.applyTheme()
         }
     }
@@ -76,10 +62,13 @@ public final class BarView: NSView {
     public private(set) var activeWorkspaceID: Int = 1
     public private(set) var currentAppName: String = ""
     public private(set) var currentWindowTitle: String = ""
+    public var workspaceIDs: [Int] { workspacePills.map(\.workspaceID) }
 
     public var onWorkspaceSelected: ((Int) -> Void)?
     public var onNotificationClicked: (() -> Void)?
     public var onPowerClicked: (() -> Void)?
+    public var onPopoverPresentationRequested: (() -> Void)?
+    public var onPopoverDismissed: (() -> Void)?
 
     // The Three Floating Glass Capsules (Islands)
     public let leftCapsule = FloatingCapsuleView(cornerRadius: 5.0)
@@ -111,12 +100,17 @@ public final class BarView: NSView {
     public let volumeContainer = ClickablePill()
     public let volumeLabel = NSTextField(labelWithString: "  80%")
     public private(set) var volumePopover: VolumePopoverPanel?
+    public var hasOpenTopBarPopover: Bool {
+        volumePopover != nil || calendarPopover != nil || wifiPopover != nil
+    }
 
     // Right Island Elements: Notification, Network, Hardware (CPU/MEM), Power
     public let notificationContainer = ClickablePill()
     public let notificationLabel = NSTextField(labelWithString: "󱅫")
 
+    public let networkContainer = ClickablePill()
     public let networkLabel = NSTextField(labelWithString: "  Wi-Fi")
+    public private(set) var wifiPopover: WiFiPopoverPanel?
     public let cpuLabel = NSTextField(labelWithString: "󰍛  24%")
     public let memLabel = NSTextField(labelWithString: "  45%")
 
@@ -124,8 +118,6 @@ public final class BarView: NSView {
     public let powerLabel = NSTextField(labelWithString: "󰐥")
     private var currentWlogoutWindow: WlogoutWindow?
 
-    // Periodic update timer
-    nonisolated(unsafe) private var updateTimer: Timer?
     public var clockFormat: String = "h:mm a  EEE, MMM d" {
         didSet {
             dateFormatter.dateFormat = clockFormat
@@ -138,7 +130,7 @@ public final class BarView: NSView {
         return df
     }()
 
-    public init(frame frameRect: NSRect = .zero, workspaceCount: Int = 6, theme: HyprTheme = .shared, clockFormat: String = "h:mm a  EEE, MMM d") {
+    public init(frame frameRect: NSRect = .zero, workspaceCount: Int = 9, theme: HyprTheme = .shared, clockFormat: String = "h:mm a  EEE, MMM d") {
         self.theme = theme
         self.clockFormat = clockFormat
         super.init(frame: frameRect)
@@ -150,12 +142,12 @@ public final class BarView: NSView {
     public required init?(coder: NSCoder) {
         self.theme = .shared
         super.init(coder: coder)
-        setupViews(workspaceCount: 6)
+        setupViews(workspaceCount: 9)
         startTimers()
     }
 
     deinit {
-        updateTimer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
 
     private func setupViews(workspaceCount: Int) {
@@ -431,10 +423,18 @@ public final class BarView: NSView {
         notificationContainer.translatesAutoresizingMaskIntoConstraints = false
         notificationContainer.wantsLayer = true
         notificationContainer.onClick = { [weak self] in
-            self?.closeVolumePopover(animate: false)
-            self?.closeCalendarPopover(animate: false)
-            NotificationCenterManager.shared.toggleDrawer()
-            self?.onNotificationClicked?()
+            guard let self else { return }
+            self.closeAllPopovers(animate: false)
+            if let window = self.window {
+                let anchor = window.convertToScreen(
+                    self.notificationContainer.convert(self.notificationContainer.bounds, to: nil)
+                )
+                NotificationCenterManager.shared.toggleDrawer(
+                    screen: window.screen,
+                    anchorFrame: anchor
+                )
+            }
+            self.onNotificationClicked?()
         }
 
         notificationLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -445,9 +445,6 @@ public final class BarView: NSView {
         notificationLabel.stringValue = "󰂚"
         notificationContainer.addSubview(notificationLabel)
 
-        NotificationCenterManager.shared.onStateChange = { [weak self] in
-            self?.updateNotificationIndicator()
-        }
         updateNotificationIndicator()
 
         NSLayoutConstraint.activate([
@@ -463,13 +460,32 @@ public final class BarView: NSView {
         rightCapsule.stackView.addArrangedSubview(notificationContainer)
 
         // 2. Network:  {ssid}
+        networkContainer.translatesAutoresizingMaskIntoConstraints = false
+        networkContainer.wantsLayer = true
+        networkContainer.onClick = { [weak self] in
+            self?.closeVolumePopover(animate: false)
+            self?.closeCalendarPopover(animate: false)
+            self?.toggleWiFiPopover()
+        }
+
         networkLabel.translatesAutoresizingMaskIntoConstraints = false
         networkLabel.isEditable = false
         networkLabel.isSelectable = false
         networkLabel.font = .barFont(ofSize: 11, weight: .medium)
         networkLabel.alignment = .center
         networkLabel.stringValue = "  Wi-Fi"
-        rightCapsule.stackView.addArrangedSubview(networkLabel)
+        networkContainer.addSubview(networkLabel)
+
+        NSLayoutConstraint.activate([
+            networkLabel.centerXAnchor.constraint(equalTo: networkContainer.centerXAnchor),
+            networkLabel.centerYAnchor.constraint(equalTo: networkContainer.centerYAnchor),
+            networkLabel.topAnchor.constraint(equalTo: networkContainer.topAnchor, constant: 2.0),
+            networkLabel.bottomAnchor.constraint(equalTo: networkContainer.bottomAnchor, constant: -2.0),
+            networkLabel.leadingAnchor.constraint(equalTo: networkContainer.leadingAnchor, constant: 2.0),
+            networkLabel.trailingAnchor.constraint(equalTo: networkContainer.trailingAnchor, constant: -2.0),
+            networkContainer.heightAnchor.constraint(equalToConstant: 20.0)
+        ])
+        rightCapsule.stackView.addArrangedSubview(networkContainer)
 
         // 3. Hardware Telemetry: Separated CPU & RAM metrics
         cpuLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -573,6 +589,7 @@ public final class BarView: NSView {
 
         volumePopover?.applyTheme(barColors: barColors)
         calendarPopover?.applyTheme(barColors: barColors)
+        wifiPopover?.applyTheme(barColors: barColors)
         NotificationCenterDrawer.shared.applyTheme()
     }
 
@@ -586,7 +603,6 @@ public final class BarView: NSView {
             let pill = WorkspacePill(workspaceID: id, theme: theme)
             pill.isActive = (id == activeWorkspaceID)
             pill.onSelect = { [weak self] selectedID in
-                self?.updateActiveWorkspace(selectedID)
                 self?.onWorkspaceSelected?(selectedID)
             }
             workspacePills.append(pill)
@@ -640,21 +656,32 @@ public final class BarView: NSView {
     }
 
     public func updateBattery() {
-        let status = BatteryMonitor.currentStatus()
+        applyBattery(BatteryMonitor.currentStatus())
+    }
+
+    public func applyBattery(_ status: BatteryStatus) {
         batteryLabel.stringValue = status.formattedText
         batteryLabel.textColor = theme.resolveColor(barColors.battery, fallback: theme.secondary)
     }
 
     public func updateHardware() {
-        let cpu = HardwareMonitor.currentCPULoad()
-        let mem = HardwareMonitor.currentMemoryLoad()
+        applyHardware(
+            cpu: HardwareMonitor.currentCPULoad(),
+            memory: HardwareMonitor.currentMemoryLoad()
+        )
+    }
+
+    public func applyHardware(cpu: Int, memory: Int) {
         cpuLabel.stringValue = "󰍛  \(cpu)%"
-        memLabel.stringValue = "  \(mem)%"
+        memLabel.stringValue = "  \(memory)%"
     }
 
     public func updateVolume() {
-        let vol = VolumeMonitor.currentVolume()
-        volumeLabel.stringValue = "  \(vol)%"
+        applyVolume(VolumeMonitor.currentVolume())
+    }
+
+    public func applyVolume(_ volume: Int) {
+        volumeLabel.stringValue = "  \(volume)%"
     }
 
     public func updateNotificationIndicator() {
@@ -700,79 +727,7 @@ public final class BarView: NSView {
     }
 
     public func startTimers() {
-        // Initial setup
-        updateClock()
-        updateBattery()
-        updateHardware()
-        updateVolume()
-        updateNetwork()
-        updateNotificationIndicator()
-
-        // Wire and start MusicMonitor
-        MusicMonitor.shared.onTrackChange = { [weak self] track in
-            self?.updateMusicTrack(track)
-        }
-        MusicMonitor.shared.start()
-        updateMusicTrack(MusicMonitor.shared.currentTrack)
-
-        // Event-driven listeners for Battery, Volume and Notifications
-        BatteryMonitor.startMonitoring { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.updateBattery()
-            }
-        }
-
-        VolumeMonitor.startMonitoring { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.updateVolume()
-            }
-        }
-
-        NotificationCenter.default.removeObserver(self, name: NotificationCenterManager.stateDidChangeNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleNotificationStateDidChange),
-            name: NotificationCenterManager.stateDidChangeNotification,
-            object: nil
-        )
-
-        // Event-driven power saving: pause periodic hardware timer when screens sleep, resume on wake
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidSleepNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.updateTimer?.invalidate()
-            self?.updateTimer = nil
-        }
-
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidWakeNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidWakeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.startTimers()
-            }
-        }
-
-        // Periodic 1.0s timer only for Clock & Hardware CPU/RAM
-        guard updateTimer == nil else { return }
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                self.updateClock()
-                if !self.isHidden && self.window?.isVisible != false {
-                    self.updateHardware()
-                }
-            }
-        }
-    }
-
-    @objc private func handleNotificationStateDidChange() {
-        updateNotificationIndicator()
+        BarTelemetryCoordinator.shared.subscribe(self)
     }
 
     // MARK: - Volume / Audio Popover
@@ -787,7 +742,9 @@ public final class BarView: NSView {
 
     public func openVolumePopover() {
         closeCalendarPopover(animate: false)
+        closeWiFiPopover(animate: false)
         closeVolumePopover(animate: false)
+        onPopoverPresentationRequested?()
 
         let pillScreenRect: NSRect
         let targetScreen: NSScreen?
@@ -797,12 +754,13 @@ public final class BarView: NSView {
             targetScreen = win.screen
         } else {
             pillScreenRect = NSRect(x: 500, y: 1000, width: 60, height: 20)
-            targetScreen = NSScreen.main ?? NSScreen.screens.first
+            targetScreen = NSScreen.screens.first
         }
 
         let popover = VolumePopoverPanel(anchorFrame: pillScreenRect, screen: targetScreen)
         popover.onClose = { [weak self] in
             self?.volumePopover = nil
+            self?.notifyPopoverDismissedIfNeeded()
         }
         self.volumePopover = popover
         popover.applyTheme(barColors: barColors)
@@ -812,6 +770,7 @@ public final class BarView: NSView {
     public func closeVolumePopover(animate: Bool = true) {
         volumePopover?.dismissPopover(animate: animate)
         volumePopover = nil
+        notifyPopoverDismissedIfNeeded()
     }
 
     // MARK: - Calendar Popover
@@ -826,7 +785,9 @@ public final class BarView: NSView {
 
     public func openCalendarPopover() {
         closeVolumePopover(animate: false)
+        closeWiFiPopover(animate: false)
         closeCalendarPopover(animate: false)
+        onPopoverPresentationRequested?()
 
         let pillScreenRect: NSRect
         let targetScreen: NSScreen?
@@ -836,12 +797,13 @@ public final class BarView: NSView {
             targetScreen = win.screen
         } else {
             pillScreenRect = NSRect(x: 500, y: 1000, width: 60, height: 20)
-            targetScreen = NSScreen.main ?? NSScreen.screens.first
+            targetScreen = NSScreen.screens.first
         }
 
         let popover = CalendarPopoverPanel(anchorFrame: pillScreenRect, screen: targetScreen)
         popover.onClose = { [weak self] in
             self?.calendarPopover = nil
+            self?.notifyPopoverDismissedIfNeeded()
         }
         self.calendarPopover = popover
         popover.applyTheme(barColors: barColors)
@@ -851,20 +813,66 @@ public final class BarView: NSView {
     public func closeCalendarPopover(animate: Bool = true) {
         calendarPopover?.dismissPopover(animate: animate)
         calendarPopover = nil
+        notifyPopoverDismissedIfNeeded()
+    }
+
+    // MARK: - Wi-Fi Popover
+
+    public func toggleWiFiPopover() {
+        if let popover = wifiPopover, popover.isOpen {
+            closeWiFiPopover()
+        } else {
+            openWiFiPopover()
+        }
+    }
+
+    public func openWiFiPopover() {
+        closeVolumePopover(animate: false)
+        closeCalendarPopover(animate: false)
+        closeWiFiPopover(animate: false)
+        onPopoverPresentationRequested?()
+
+        let pillScreenRect: NSRect
+        let targetScreen: NSScreen?
+        if let win = window {
+            let pillFrameInWindow = networkContainer.convert(networkContainer.bounds, to: nil)
+            pillScreenRect = win.convertToScreen(pillFrameInWindow)
+            targetScreen = win.screen
+        } else {
+            pillScreenRect = NSRect(x: 500, y: 1000, width: 60, height: 20)
+            targetScreen = NSScreen.screens.first
+        }
+
+        let popover = WiFiPopoverPanel(anchorFrame: pillScreenRect, screen: targetScreen)
+        popover.onClose = { [weak self] in
+            self?.wifiPopover = nil
+            self?.notifyPopoverDismissedIfNeeded()
+        }
+        wifiPopover = popover
+        popover.applyTheme(barColors: barColors)
+        popover.showPopover()
+    }
+
+    public func closeWiFiPopover(animate: Bool = true) {
+        wifiPopover?.dismissPopover(animate: animate)
+        wifiPopover = nil
+        notifyPopoverDismissedIfNeeded()
+    }
+
+    public func closeAllPopovers(animate: Bool = false) {
+        closeVolumePopover(animate: animate)
+        closeCalendarPopover(animate: animate)
+        closeWiFiPopover(animate: animate)
+    }
+
+    private func notifyPopoverDismissedIfNeeded() {
+        guard !hasOpenTopBarPopover else { return }
+        onPopoverDismissed?()
     }
 
     public func stopTimers() {
-        closeVolumePopover(animate: false)
-        closeCalendarPopover(animate: false)
-        updateTimer?.invalidate()
-        updateTimer = nil
-        BatteryMonitor.stopMonitoring()
-        VolumeMonitor.stopMonitoring()
-        MusicMonitor.shared.stop()
-        NotificationCenter.default.removeObserver(self, name: NotificationCenterManager.stateDidChangeNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidSleepNotification, object: nil)
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.screensDidWakeNotification, object: nil)
+        closeAllPopovers(animate: false)
+        BarTelemetryCoordinator.shared.unsubscribe(self)
     }
 
     // MARK: - Power Menu / Wlogout
@@ -876,7 +884,7 @@ public final class BarView: NSView {
             currentWlogoutWindow = nil
             return
         }
-        let wlogout = WlogoutWindow(screen: window?.screen ?? NSScreen.main)
+        let wlogout = WlogoutWindow(screen: window?.screen ?? NSScreen.screens.first)
         wlogout.onDismiss = { [weak self] in
             self?.currentWlogoutWindow = nil
         }

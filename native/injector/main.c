@@ -1215,11 +1215,13 @@ int main(int argc, char *argv[])
     const char *explicit_lib = NULL;
     int suspend = 0;
     int daemon_mode = 0;
+    int force_no_preview_abi = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--uninstall") == 0) uninstall = 1;
         else if (strcmp(argv[i], "--daemon") == 0 || strcmp(argv[i], "--helper") == 0) daemon_mode = 1;
         else if (strcmp(argv[i], "--suspend") == 0) suspend = 1;
+        else if (strcmp(argv[i], "--force-no-preview-abi") == 0) force_no_preview_abi = 1;
         else if (isdigit((unsigned char)argv[i][0]) && target_pid == 0) target_pid = (pid_t)atoi(argv[i]);
         else if (argv[i][0] != '-') explicit_lib = argv[i];
     }
@@ -1238,8 +1240,12 @@ int main(int argc, char *argv[])
 
     int arm64e = check_arm64e_bootargs();
     if (arm64e == 0) {
-        LOG_ERR("Missing -arm64e_preview_abi boot argument.");
-        return 1;
+        if (force_no_preview_abi) {
+            LOG_WARN("Missing -arm64e_preview_abi boot argument; diagnostic override enabled.");
+        } else {
+            LOG_ERR("Missing -arm64e_preview_abi boot argument.");
+            return 1;
+        }
     }
     if (arm64e == 1) LOG_OK("-arm64e_preview_abi confirmed.");
     else LOG_WARN("Could not verify boot args -- proceeding.");

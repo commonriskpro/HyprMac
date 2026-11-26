@@ -221,7 +221,7 @@ final class NotificationTests: XCTestCase {
     @MainActor
     func testDrawerGeometry() {
         let drawer = NotificationCenterDrawer()
-        let screen = NSScreen.main ?? NSScreen.screens.first
+        let screen = NSScreen.screens.first
         let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
         let expectedX = screenFrame.maxX - NotificationCenterDrawer.drawerWidth - NotificationCenterDrawer.drawerMarginRight
 

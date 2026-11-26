@@ -107,6 +107,7 @@ def get(image, light=False, **kwargs):
     cols16 = kwargs.get("c16", False)
     palette = _dominant_palette(_read_sampled_pixels(image))
     palette.sort(key=util.rgb_to_yiq)
-    expanded = [*palette, *palette]
-    expanded[0] = util.darken_color(expanded[0], 0.80)
-    return colors.generic_adjust(expanded, light, c16=cols16)
+    # Match pywal's wal backend: normal colors reuse the bright half of the
+    # palette, while generic_adjust handles the dark background and contrast.
+    raw_colors = palette[:1] + palette[8:] + palette[8:-1]
+    return colors.generic_adjust(raw_colors, light, c16=cols16)

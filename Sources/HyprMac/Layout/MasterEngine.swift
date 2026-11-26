@@ -200,6 +200,17 @@ public final class MasterEngine {
         return _cachedFrames
     }
 
+    /// Finds a tiled window whose frame contains the given point, excluding a specified window ID.
+    public func findWindow(at point: CGPoint, excluding: CGWindowID? = nil) -> CGWindowID? {
+        for (wid, frame) in currentFrames() {
+            if let exc = excluding, wid == exc { continue }
+            if frame.contains(point) {
+                return wid
+            }
+        }
+        return nil
+    }
+
     @discardableResult
     public func swapWindows(windowA: CGWindowID, windowB: CGWindowID, in screenBounds: CGRect) -> [CGWindowID: CGRect] {
         guard let idxA = managedWindowOrder.firstIndex(of: windowA),
@@ -324,6 +335,41 @@ public final class MasterEngine {
             bridge: bridge,
             isFullscreen: isFullscreen
         )
+    }
+
+    @discardableResult
+    public func reconcileFrames(
+        threshold: CGFloat = 2.0,
+        isFloating: (CGWindowID) -> Bool = { _ in false },
+        boundsProvider: (CGWindowID) -> CGRect? = {
+            AnimationEngine.shared.currentVisualFrame(windowID: $0) ??
+            WindowDetector.shared.getWindowBounds(windowID: $0)
+        },
+        frameSetter: (CGWindowID, CGRect) -> Void = { wid, frame in
+            _ = WindowDetector.shared.setWindowFrame(windowID: wid, frame: frame)
+        }
+    ) -> [CGWindowID] {
+        var snapped: [CGWindowID] = []
+        for (wid, allocatedFrame) in currentFrames() {
+            if isFloating(wid) || isFullscreen?(wid) == true {
+                continue
+            }
+            if AnimationEngine.shared.isAnimating(windowID: wid) {
+                continue
+            }
+            guard let physicalFrame = boundsProvider(wid) else { continue }
+            let diff = max(
+                abs(physicalFrame.origin.x - allocatedFrame.origin.x),
+                abs(physicalFrame.origin.y - allocatedFrame.origin.y),
+                abs(physicalFrame.width - allocatedFrame.width),
+                abs(physicalFrame.height - allocatedFrame.height)
+            )
+            if diff > threshold {
+                frameSetter(wid, allocatedFrame)
+                snapped.append(wid)
+            }
+        }
+        return snapped
     }
 }
 

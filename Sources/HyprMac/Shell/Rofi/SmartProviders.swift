@@ -7,7 +7,7 @@ public enum RofiSearchResult: @unchecked Sendable, Identifiable, Equatable {
     case systemCommand(id: String, title: String, subtitle: String, icon: String, action: @Sendable () -> Void)
     case runBinary(name: String, path: String)
     case wallpaper(path: String, name: String, category: String)
-    case window(windowID: CGWindowID, title: String, appName: String, workspace: Int, icon: NSImage)
+    case window(windowID: CGWindowID, title: String, appName: String, workspace: WorkspaceID, icon: NSImage)
     case clipboard(text: String, date: Date)
 
     public var id: String {
@@ -62,7 +62,7 @@ public enum RofiSearchResult: @unchecked Sendable, Identifiable, Equatable {
         case .wallpaper(let path, _, let category):
             return category.isEmpty ? path : "\(category) • \(path)"
         case .window(_, _, let appName, let ws, _):
-            return "Workspace \(ws) • \(appName)"
+            return "Display \(ws.displayID) • Workspace \(ws.number) • \(appName)"
         case .clipboard(let text, let date):
             let formatter = RelativeDateTimeFormatter()
             formatter.unitsStyle = .short
@@ -608,13 +608,16 @@ public enum WindowProvider {
             rawItems = cachedWindows
         } else {
             let windows = WindowDetector.shared.getEligibleWindows()
-            var items: [(wid: CGWindowID, title: String, appName: String, workspace: Int, icon: NSImage)] = []
+            var items: [(wid: CGWindowID, title: String, appName: String, workspace: WorkspaceID, icon: NSImage)] = []
 
             for win in windows {
                 let wid = win.windowID
                 let title = win.title
                 let appName = win.appName
-                let ws = WorkspaceManager.shared.workspace(for: wid) ?? WorkspaceManager.shared.activeWorkspace
+                let displayID = WorkspaceManager.shared.displayID(forWindowFrame: win.bounds)
+                    ?? WorkspaceManager.shared.focusedMonitorID
+                let ws = WorkspaceManager.shared.workspaceID(for: wid)
+                    ?? WorkspaceManager.shared.activeWorkspaceID(for: displayID)
                 let icon: NSImage
                 if let runningApp = NSRunningApplication(processIdentifier: win.processID),
                    let appIcon = runningApp.icon {

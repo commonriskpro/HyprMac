@@ -26,10 +26,11 @@ public final class CompositorDaemon {
     private var config: HyprConfig
 
     private let app = NSApplication.shared
-    private var bar: HyprBarWindow?
+    private let barRegistry: HyprBarRegistry
     private let effectsManager = CompositorEffectsManager.shared
     private var dwindleEngine: DwindleEngine!
     private var masterEngine: MasterEngine!
+    private var didCreateInitialDisplayEngines = false
     private let workspaceManager = WorkspaceManager.shared
     private let animationEngine = AnimationEngine.shared
     private let keyManager = KeybindManager.shared
@@ -45,12 +46,116 @@ public final class CompositorDaemon {
 
     private var lastWid: CGWindowID = 0
     private var lastFrame: NSRect = .zero
-    private var lastTitle: String = ""
 
     private var draggedWid: CGWindowID? = nil
     private var dragStartFrame: CGRect? = nil
     private var dragStartMousePoint: NSPoint? = nil
     private var isDragging: Bool = false
+
+    private var modifierDragWid: CGWindowID? = nil
+    private let smoothDragController = SmoothWindowDragController()
+
+    /// Window currently held by the pointer, either through a native titlebar
+    /// drag or a modifier+mouse `bindm` drag.
+    private var activeDragWindowID: CGWindowID? {
+        modifierDragWid ?? smoothDragController.activeWindowID ?? draggedWid
+    }
+
+    private func currentCGPointerLocation() -> CGPoint {
+        let appKitPoint = NSEvent.mouseLocation
+        let referenceMaxY = DisplayOutput.currentReferenceMaxY()
+        return DisplayOutput.cgPoint(
+            forAppKitPoint: appKitPoint,
+            referenceMaxY: referenceMaxY
+        )
+    }
+
+    private func reconcileDisplayEngines(for outputs: [DisplayOutput]) {
+        for output in outputs {
+            let workspaceID = workspaceManager.activeWorkspaceID(for: output.displayID)
+            if !didCreateInitialDisplayEngines {
+                if let dwindle = dwindleEngine {
+                    dwindle.isFullscreen = { [weak keyManager] wid in
+                        keyManager?.isFullscreen(windowID: wid) ?? false
+                    }
+                    workspaceManager.registerDwindleEngine(dwindle, for: workspaceID)
+                }
+                if let master = masterEngine {
+                    master.isFullscreen = { [weak keyManager] wid in
+                        keyManager?.isFullscreen(windowID: wid) ?? false
+                    }
+                    workspaceManager.registerMasterEngine(master, for: workspaceID)
+                }
+                didCreateInitialDisplayEngines = true
+                continue
+            }
+
+            if workspaceManager.resolvedDwindleEngine(for: workspaceID) == nil {
+                let dwindle = DwindleEngine(gapsIn: config.gapsIn, gapsOut: config.gapsOut)
+                dwindle.isFullscreen = { [weak keyManager] wid in
+                    keyManager?.isFullscreen(windowID: wid) ?? false
+                }
+                workspaceManager.registerDwindleEngine(dwindle, for: workspaceID)
+            }
+            if workspaceManager.resolvedMasterEngine(for: workspaceID) == nil {
+                let master = MasterEngine(
+                    gapsIn: config.gapsIn,
+                    gapsOut: config.gapsOut,
+                    mfact: config.masterMfact,
+                    orientation: MasterOrientation(rawValue: config.masterOrientation.lowercased()) ?? .left,
+                    newOnTop: config.masterNewOnTop
+                )
+                master.isFullscreen = { [weak keyManager] wid in
+                    keyManager?.isFullscreen(windowID: wid) ?? false
+                }
+                workspaceManager.registerMasterEngine(master, for: workspaceID)
+            }
+        }
+
+        // Disconnected engines remain registered so hotplug can restore their
+        // workspace state. Stale runtime-only bounds are ignored while detached.
+    }
+
+    private func dwindleEngine(for displayID: CGDirectDisplayID) -> DwindleEngine? {
+        dwindleEngine(for: workspaceManager.activeWorkspaceID(for: displayID))
+    }
+
+    private func dwindleEngine(for workspaceID: WorkspaceID) -> DwindleEngine? {
+        workspaceManager.resolvedDwindleEngine(for: workspaceID)
+    }
+
+    private func masterEngine(for displayID: CGDirectDisplayID) -> MasterEngine? {
+        masterEngine(for: workspaceManager.activeWorkspaceID(for: displayID))
+    }
+
+    private func masterEngine(for workspaceID: WorkspaceID) -> MasterEngine? {
+        workspaceManager.resolvedMasterEngine(for: workspaceID)
+    }
+
+    private func layoutEngine(for displayID: CGDirectDisplayID) -> MonitorLayoutTarget {
+        workspaceManager.layoutTarget(for: displayID)
+    }
+
+    private func retileDisplay(
+        _ displayID: CGDirectDisplayID,
+        bounds: CGRect? = nil,
+        animated: Bool = true
+    ) -> [CGWindowID: CGRect] {
+        let frames = workspaceManager.retileMonitor(
+            displayID,
+            in: bounds,
+            apply: true,
+            animated: animated
+        )
+        return frames
+    }
+
+    public nonisolated static func reconciledLayoutTarget(
+        existing: MonitorLayoutTarget?,
+        configured: MonitorLayoutTarget
+    ) -> MonitorLayoutTarget {
+        existing ?? configured
+    }
 
     // MARK: - Shared Static Helpers
 
@@ -71,41 +176,120 @@ public final class CompositorDaemon {
         }
     }
 
-    @MainActor
-    public static func computeTilingBounds(bar: HyprBarWindow? = nil) -> CGRect {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
-            return .zero
+    private func displayID(for windowID: CGWindowID) -> CGDirectDisplayID {
+        workspaceManager.displayID(forWindow: windowID)
+            ?? WindowDetector.shared.getWindowBounds(windowID: windowID, pid: workspaceManager.getPID(for: windowID))
+                .flatMap { workspaceManager.displayID(forWindowFrame: $0) }
+            ?? workspaceManager.focusedMonitorID
+    }
+
+    private var focusedBar: HyprBarWindow? {
+        barRegistry.focusedOrPrimaryBar
+    }
+
+    private func isBarWindow(_ windowID: CGWindowID) -> Bool {
+        barRegistry.isBarWindow(windowID)
+    }
+
+    private func tilingBounds(for windowID: CGWindowID) -> CGRect {
+        let displayID = displayID(for: windowID)
+        return workspaceManager.tilingBounds(for: displayID)
+    }
+
+    private func fullscreenBounds(for windowID: CGWindowID) -> CGRect {
+        let displayID = displayID(for: windowID)
+        return workspaceManager.fullscreenBounds(for: displayID)
+    }
+
+    private func eligibleWindowsAcrossDisplays(
+        excludingPIDs: Set<pid_t> = [getpid()],
+        windowListSnapshot: [[String: Any]]? = nil,
+        pendingWindowIDs: Set<CGWindowID> = []
+    ) -> [(windowID: CGWindowID, pid: pid_t, appName: String, title: String, bounds: CGRect, bundleID: String)] {
+        var displayIDs = workspaceManager.orderedDisplayIDs()
+        if displayIDs.isEmpty {
+            displayIDs = [workspaceManager.focusedMonitorID]
         }
-        let screenFrame = screen.frame
-        let vis = screen.visibleFrame
-        let menuBarHeight = max(0.0, (screenFrame.origin.y + screenFrame.height) - (vis.origin.y + vis.height))
-        let effectiveBar = bar ?? HyprBarWindow.shared
-        let rawBarBottomY = effectiveBar?.barBottomY ?? 0.0
-        let barBottomY = rawBarBottomY > 0.0 ? rawBarBottomY : 37.0
+        var seen = Set<CGWindowID>()
+        var result: [(CGWindowID, pid_t, String, String, CGRect, String)] = []
+        for displayID in displayIDs {
+            let windows = Self.getEligibleUserWindows(
+                in: workspaceManager.tilingBounds(for: displayID),
+                excludingPIDs: excludingPIDs,
+                windowListSnapshot: windowListSnapshot,
+                pendingWindowIDs: pendingWindowIDs
+            )
+            for window in windows where seen.insert(window.windowID).inserted {
+                result.append(window)
+            }
+        }
+        return result
+    }
 
+    @MainActor
+    public static func tilingBounds(
+        for display: DisplayOutput,
+        barBottomY: CGFloat = 37.0
+    ) -> CGRect {
+        let menuBarHeight = max(0.0, display.appKitFrame.maxY - display.appKitVisibleFrame.maxY)
         let topOrigin = max(menuBarHeight, barBottomY)
-        let tilingHeight = max(0.0, screenFrame.height - topOrigin)
-
         return CGRect(
-            x: screenFrame.origin.x,
-            y: topOrigin,
-            width: screenFrame.width,
-            height: tilingHeight
+            x: display.frame.origin.x,
+            y: display.frame.origin.y + topOrigin,
+            width: display.frame.width,
+            height: max(0.0, display.frame.height - topOrigin)
         )
     }
 
     @MainActor
-    public static func computeFullscreenBounds(bar: HyprBarWindow? = nil) -> CGRect {
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+    public static func fullscreenBounds(for display: DisplayOutput) -> CGRect {
+        display.frame
+    }
+
+    @MainActor
+    public static func computeTilingBounds(
+        displayID: CGDirectDisplayID? = nil,
+        bar: HyprBarWindow? = nil
+    ) -> CGRect {
+        let resolvedID = displayID ?? WorkspaceManager.shared.focusedMonitorID
+        let display: DisplayOutput?
+        if let cached = WorkspaceManager.shared.outputsByDisplayID[resolvedID] {
+            display = cached
+        } else {
+            let displays = DisplayOutput.currentDisplays()
+            display = displays.first(where: { $0.displayID == resolvedID })
+                ?? (displayID == nil ? displays.first : nil)
+        }
+        guard let display = display else {
             return .zero
         }
-        let screenFrame = screen.frame
-        return CGRect(
-            x: screenFrame.origin.x,
-            y: 0.0,
-            width: screenFrame.width,
-            height: screenFrame.height
+        let sharedBar = HyprBarWindow.shared
+        let effectiveBar = bar ?? (
+            sharedBar?.displayID == display.displayID ? sharedBar : nil
         )
+        let rawBarBottomY = effectiveBar?.barBottomY ?? 0.0
+        let barBottomY = rawBarBottomY > 0.0 ? rawBarBottomY : 37.0
+        return tilingBounds(for: display, barBottomY: barBottomY)
+    }
+
+    @MainActor
+    public static func computeFullscreenBounds(
+        displayID: CGDirectDisplayID? = nil,
+        bar: HyprBarWindow? = nil
+    ) -> CGRect {
+        let resolvedID = displayID ?? WorkspaceManager.shared.focusedMonitorID
+        let display: DisplayOutput?
+        if let cached = WorkspaceManager.shared.outputsByDisplayID[resolvedID] {
+            display = cached
+        } else {
+            let displays = DisplayOutput.currentDisplays()
+            display = displays.first(where: { $0.displayID == resolvedID })
+                ?? (displayID == nil ? displays.first : nil)
+        }
+        guard let display = display else {
+            return .zero
+        }
+        return fullscreenBounds(for: display)
     }
 
     // MARK: - Public Run Entry Points
@@ -161,6 +345,7 @@ public final class CompositorDaemon {
         }
 
         self.dwindleEngine = DwindleEngine(gapsIn: self.config.gapsIn, gapsOut: self.config.gapsOut)
+        self.barRegistry = HyprBarRegistry(workspaceManager: WorkspaceManager.shared)
         self.masterEngine = MasterEngine(
             gapsIn: self.config.gapsIn,
             gapsOut: self.config.gapsOut,
@@ -176,6 +361,7 @@ public final class CompositorDaemon {
         printBanner()
         setupEnvironmentAndSession()
         setupEnginesAndWorkspaces()
+        setupBars()
         setupKeybinds()
         setupWallpaperWatcher()
         setupSignalHandlers()
@@ -203,7 +389,7 @@ public final class CompositorDaemon {
         Layout:         \(config.layout)
         Animations:     Enabled: \(config.animationsEnabled)
         Bindings:       \(config.bindings.count) shortcuts registered
-        Shell:          HyprBar (Waybar native) active on top screen
+        Shell:          HyprBar (Waybar native) active on every display
         Session:        Apple menu bar hidden, full screen reserved
         Press Ctrl+C to stop and restore native macOS Aqua.
         ==================================================
@@ -239,15 +425,26 @@ public final class CompositorDaemon {
         ClientDecorationLoader.shared.ignoredApps = config.ignoredClientApps
         ClientDecorationLoader.shared.start(stripDecorations: config.stripDecorations)
 
-        // 2. Launch native Waybar-style status bar
-        let barWindow = HyprBarWindow()
-        self.bar = barWindow
-        HyprBarWindow.shared = barWindow
-        barWindow.barView.barColors = config.barColors
-        NotificationCenterManager.shared.start()
-        barWindow.showBar()
-        _ = try? HyprServerBridge.shared.setMenuBarSuppression(suppress: true, exemptWid: UInt32(barWindow.windowNumber))
-        _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
+    }
+
+    private func setupBars() {
+        barRegistry.applyConfiguration(
+            theme: HyprTheme.shared,
+            barColors: config.barColors
+        )
+        barRegistry.onMenuBarSuppressionReapply = { [weak self] in
+            guard let self else { return }
+            let bars = self.barRegistry.allBars
+            if bars.isEmpty { return }
+            for bar in bars {
+                _ = try? HyprServerBridge.shared.setMenuBarSuppression(
+                    suppress: true,
+                    exemptWid: UInt32(bar.windowNumber)
+                )
+            }
+            _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
+        }
+        barRegistry.synchronize()
     }
 
     private func setupEnginesAndWorkspaces() {
@@ -257,46 +454,94 @@ public final class CompositorDaemon {
             workspaceManager.masterEngine = masterEngine
         }
         workspaceManager.borderManager = effectsManager
-        workspaceManager.boundsProvider = { Self.computeTilingBounds() }
-        workspaceManager.fullscreenBoundsProvider = { MainActor.assumeIsolated { Self.computeFullscreenBounds() } }
+        workspaceManager.boundsProvider = { [weak self] in
+            let displayID = WorkspaceManager.shared.focusedMonitorID
+            return Self.computeTilingBounds(
+                displayID: displayID,
+                bar: self?.barRegistry.bar(for: displayID)
+            )
+        }
+        workspaceManager.boundsProviderForDisplay = { [weak self] displayID in
+            Self.computeTilingBounds(
+                displayID: displayID,
+                bar: self?.barRegistry.bar(for: displayID)
+            )
+        }
+        workspaceManager.fullscreenBoundsProvider = {
+            MainActor.assumeIsolated {
+                Self.computeFullscreenBounds(displayID: WorkspaceManager.shared.focusedMonitorID)
+            }
+        }
+        workspaceManager.fullscreenBoundsProviderForDisplay = { displayID in
+            MainActor.assumeIsolated {
+                Self.computeFullscreenBounds(displayID: displayID)
+            }
+        }
+
+        let initialOutputs = DisplayOutput.currentDisplays()
+        workspaceManager.registerOutputs(initialOutputs)
+        reconcileDisplayEngines(for: initialOutputs)
+        let configuredLayout: MonitorLayoutTarget =
+            config.layout.lowercased() == "master" ? .master : .dwindle
+        for output in initialOutputs {
+            workspaceManager.setLayoutTarget(configuredLayout, on: output.displayID)
+        }
 
         // 3c-2. Apply workspace-monitor bindings from config
         for (ws, spec) in config.workspaceMonitorBindings {
-            if let idx = Int(spec), idx >= 0 && idx < NSScreen.screens.count {
-                let scr = NSScreen.screens[idx]
-                if let dID = scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
-                    workspaceManager.bindWorkspace(ws, toDisplay: dID)
-                }
+            if let idx = Int(spec), idx >= 0 && idx < initialOutputs.count {
+                workspaceManager.bindWorkspace(ws, toDisplay: initialOutputs[idx].displayID)
             }
         }
+        workspaceManager.reconcileMonitors(availableDisplays: initialOutputs.map(\.displayID))
 
         // Reconcile multi-monitor layout on display hot-plug/unplug
         screenParamsObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
-        ) { _ in
+        ) { [weak self] _ in
             MainActor.assumeIsolated {
-                let displayIDs = NSScreen.screens.compactMap { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID }
-                WorkspaceManager.shared.reconcileMonitors(availableDisplays: displayIDs)
+                guard let self = self else { return }
+                let outputs = DisplayOutput.currentDisplays()
+                WorkspaceManager.shared.registerOutputs(outputs)
+                self.reconcileDisplayEngines(for: outputs)
+                WorkspaceManager.shared.reconcileMonitors(availableDisplays: outputs.map(\.displayID))
+                for output in outputs {
+                    let existing = WorkspaceManager.shared.hasLayoutTarget(for: output.displayID)
+                        ? WorkspaceManager.shared.layoutTarget(for: output.displayID)
+                        : nil
+                    WorkspaceManager.shared.setLayoutTarget(
+                        Self.reconciledLayoutTarget(
+                            existing: existing,
+                            configured: configuredLayout
+                        ),
+                        on: output.displayID
+                    )
+                }
+                WorkspaceManager.shared.convergeWindowVisibilityForCurrentTopology()
+                self.barRegistry.synchronize(screens: NSScreen.screens)
+                self.barRegistry.updateAllWorkspaceIndicators()
+                self.reconcileWindows(forceRetile: true)
+                self.updateFocusAndBorders(forceUpdate: true)
             }
         }
 
         // 3d. Hyprland-identical window animation subsystem
         animationEngine.config = config
 
-        workspaceManager.onWorkspaceChange = { [weak self] ws in
+        workspaceManager.onWorkspaceChange = { [weak self] _ in
             guard let self = self else { return }
             self.transitionTracker.lastWorkspaceSwitchTime = ProcessInfo.processInfo.systemUptime
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    self.bar?.updateActiveWorkspace(ws)
+                    self.barRegistry.updateAllWorkspaceIndicators()
                     self.syncBarFullscreenState()
                 }
             } else {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self.bar?.updateActiveWorkspace(ws)
+                        self.barRegistry.updateAllWorkspaceIndicators()
                         self.syncBarFullscreenState()
                     }
                 }
@@ -316,22 +561,53 @@ public final class CompositorDaemon {
 
     private func setupKeybinds() {
         keyManager.masterEngine = masterEngine
+        _ = keyManager.registerMouseBinding(
+            HyprBinding(flags: "m", mod: "ALT", key: "mouse:272", dispatcher: "movewindow")
+        )
+        _ = keyManager.registerMouseBinding(
+            HyprBinding(flags: "m", mod: "CTRL", key: "mouse:272", dispatcher: "movewindow")
+        )
         keyManager.register(bindings: config.bindings)
         keyManager.onBuiltinShellAction = { action in
             ShellCommandCoordinator.shared.handleAction(action)
+        }
+        keyManager.onFullscreenBarReveal = { [weak self] displayID in
+            guard let self else { return }
+            let bar = displayID.flatMap { self.barRegistry.bar(for: $0) } ?? self.focusedBar
+            if let bar, bar.isFullscreenAutoHide, !bar.isRevealedInFullscreen {
+                bar.revealInFullscreen(animated: true)
+            }
+        }
+        keyManager.onMouseDragBegan = { [weak self] cgPoint, appKitPoint in
+            self?.beginModifierDrag(cgPoint: cgPoint, appKitPoint: appKitPoint)
+        }
+        keyManager.onMouseDragMoved = nil
+        let dragController = smoothDragController
+        keyManager.onMouseDragPointerSample = { cgPoint in
+            dragController.updatePointerSample(cgPoint)
+        }
+        keyManager.onMouseDragEnded = { [weak self] cgPoint, appKitPoint in
+            self?.endModifierDrag(cgPoint: cgPoint, appKitPoint: appKitPoint)
         }
 
         keyManager.onSwapWindow = { [weak self] widA, widB in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    let tilingBounds = Self.computeTilingBounds()
-                    if self.config.layout.lowercased() == "master" {
-                        let frames = self.masterEngine.swapWindows(windowA: widA, windowB: widB, in: tilingBounds)
-                        self.masterEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    let displayID = self.displayID(for: widA)
+                    if !self.workspaceManager.outputsByDisplayID.isEmpty {
+                        guard self.displayID(for: widB) == displayID else { return }
+                    }
+                    let tilingBounds = self.workspaceManager.tilingBounds(for: displayID)
+                    if self.layoutEngine(for: displayID) == .master,
+                       let engine = self.masterEngine(for: displayID) {
+                        let frames = engine.swapWindows(windowA: widA, windowB: widB, in: tilingBounds)
+                        engine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    } else if let engine = self.dwindleEngine(for: displayID) {
+                        let frames = engine.swapWindows(windowA: widA, windowB: widB, in: tilingBounds)
+                        engine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
                     } else {
-                        let frames = self.dwindleEngine.swapWindows(windowA: widA, windowB: widB, in: tilingBounds)
-                        self.dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                        _ = self.retileDisplay(displayID, bounds: tilingBounds)
                     }
                 }
             }
@@ -341,16 +617,17 @@ public final class CompositorDaemon {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    let tilingBounds = Self.computeTilingBounds()
-                    let activeIDs = self.workspaceManager.activeWindowIDs()
-                    let activeTiledIDs = activeIDs.filter { !self.keyManager.isFloating(windowID: $0) }
-                    let frames = self.dwindleEngine.tileWindows(windowIDs: activeTiledIDs, in: tilingBounds)
-                    self.dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    let displayID = self.displayID(for: wid)
+                    _ = self.retileDisplay(displayID)
                     if isFloating {
                         self.effectsManager.hideOverlay(for: wid)
                     }
                     let f = WindowDetector.shared.getFocusedWindow()
-                    self.effectsManager.update(focused: f, managedFrames: self.dwindleEngine.currentFrames(), config: self.config)
+                    self.effectsManager.update(
+                        focused: f,
+                        managedFrames: self.workspaceManager.currentFramesAll(),
+                        config: self.config
+                    )
                 }
             }
         }
@@ -358,17 +635,18 @@ public final class CompositorDaemon {
         keyManager.onFullscreenToggle = { [weak self] wid, isFullscreen, savedFrame in
             MainActor.assumeIsolated {
                 guard let self = self else { return }
-                let tilingBounds = Self.computeTilingBounds()
-                let activeIDs = self.workspaceManager.activeWindowIDs()
+                let displayID = self.displayID(for: wid)
+                let tilingBounds = self.workspaceManager.tilingBounds(for: displayID)
+                let currentFrames = self.workspaceManager.currentFrames(on: displayID)
 
                 SkyLightBridge.shared.disableUpdate()
                 defer { SkyLightBridge.shared.reenableUpdate() }
 
                 if isFullscreen {
-                    let fullBounds = Self.computeFullscreenBounds()
-                    let curBounds = savedFrame ?? self.dwindleEngine.currentFrames()[wid] ?? WindowDetector.shared.fastFocusedWindow()?.bounds ?? WindowDetector.shared.getWindowBounds(windowID: wid) ?? fullBounds
+                    let fullBounds = self.fullscreenBounds(for: wid)
+                    let curBounds = savedFrame ?? currentFrames[wid] ?? WindowDetector.shared.fastFocusedWindow()?.bounds ?? WindowDetector.shared.getWindowBounds(windowID: wid) ?? fullBounds
                     self.workspaceManager.setStoredFrame(fullBounds, for: wid)
-                    self.bar?.setFullscreenAutoHide(true, animated: true)
+                    self.barRegistry.setFullscreenAutoHide(true, on: displayID, animated: true)
 
                     // 1. Immediately apply physical frame for the fullscreen window at t = 0
                     WindowDetector.shared.setWindowFrame(windowID: wid, frame: fullBounds)
@@ -386,13 +664,16 @@ public final class CompositorDaemon {
                     ) { [weak self] _ in
                         guard let self = self else { return }
                         let f = WindowDetector.shared.getFocusedWindow()
-                        self.effectsManager.update(focused: f, managedFrames: self.dwindleEngine.currentFrames(), config: self.config)
+                        self.effectsManager.update(
+                            focused: f,
+                            managedFrames: self.workspaceManager.currentFramesAll(),
+                            config: self.config
+                        )
                     }
                 } else {
                     // Restoring from fullscreen: recompute tiling with all active windows restored
-                    let allTiledIDs = activeIDs.filter { !self.keyManager.isFloating(windowID: $0) }
-                    let frames = self.dwindleEngine.tileWindows(windowIDs: allTiledIDs, in: tilingBounds)
-                    let fullBounds = Self.computeFullscreenBounds()
+                    let frames = self.retileDisplay(displayID, bounds: tilingBounds)
+                    let fullBounds = self.fullscreenBounds(for: wid)
                     let targetFrame: CGRect
 
                     if self.keyManager.isFloating(windowID: wid) {
@@ -411,7 +692,7 @@ public final class CompositorDaemon {
                     var otherFrames = frames
                     otherFrames.removeValue(forKey: wid)
                     for (otherWid, otherFrame) in otherFrames {
-                        let curFrame = self.dwindleEngine.currentFrames()[otherWid] ?? self.workspaceManager.storedFrame(for: otherWid)
+                        let curFrame = currentFrames[otherWid] ?? self.workspaceManager.storedFrame(for: otherWid)
                         if curFrame != otherFrame {
                             self.workspaceManager.setStoredFrame(otherFrame, for: otherWid)
                             WindowDetector.shared.setWindowFrame(windowID: otherWid, frame: otherFrame)
@@ -428,7 +709,11 @@ public final class CompositorDaemon {
                     ) { [weak self] _ in
                         guard let self = self else { return }
                         let f = WindowDetector.shared.getFocusedWindow()
-                        self.effectsManager.update(focused: f, managedFrames: self.dwindleEngine.currentFrames(), config: self.config)
+                        self.effectsManager.update(
+                            focused: f,
+                            managedFrames: self.workspaceManager.currentFramesAll(),
+                            config: self.config
+                        )
                     }
                     self.syncBarFullscreenState()
                 }
@@ -439,7 +724,7 @@ public final class CompositorDaemon {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    self.bar?.updateActiveWorkspace(self.workspaceManager.activeWorkspace)
+                    self.barRegistry.updateAllWorkspaceIndicators()
                 }
             }
         }
@@ -448,9 +733,9 @@ public final class CompositorDaemon {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    let tilingBounds = Self.computeTilingBounds()
-                    let frames = self.dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
-                    self.dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    let displayID = self.displayID(for: wid)
+                    self.workspaceManager.removeWindowFromLayoutEngine(wid, on: displayID)
+                    self.workspaceManager.applyCurrentFrames(on: displayID)
                     self.effectsManager.hideOverlay(for: wid)
                 }
             }
@@ -460,9 +745,9 @@ public final class CompositorDaemon {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    let tilingBounds = Self.computeTilingBounds()
-                    let frames = self.dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
-                    self.dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    let displayID = self.displayID(for: wid)
+                    self.workspaceManager.removeWindowFromLayoutEngine(wid, on: displayID)
+                    self.workspaceManager.applyCurrentFrames(on: displayID)
                     self.effectsManager.hideOverlay(for: wid)
                     self.syncBarFullscreenState()
                 }
@@ -473,9 +758,15 @@ public final class CompositorDaemon {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    let tilingBounds = Self.computeTilingBounds()
-                    let frames = self.dwindleEngine.toggleSplit(in: tilingBounds)
-                    self.dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    let displayID = self.workspaceManager.focusedMonitorID
+                    guard self.workspaceManager.supportsDwindleSplitResize(on: displayID) else {
+                        return
+                    }
+                    let tilingBounds = self.workspaceManager.tilingBounds(for: displayID)
+                    if let engine = self.dwindleEngine(for: displayID) {
+                        let frames = engine.toggleSplit(in: tilingBounds)
+                        engine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    }
                 }
             }
         }
@@ -484,9 +775,15 @@ public final class CompositorDaemon {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    let tilingBounds = Self.computeTilingBounds()
-                    let frames = self.dwindleEngine.adjustSplitRatio(delta: delta, in: tilingBounds)
-                    self.dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    let displayID = self.workspaceManager.focusedMonitorID
+                    guard self.workspaceManager.supportsDwindleSplitResize(on: displayID) else {
+                        return
+                    }
+                    let tilingBounds = self.workspaceManager.tilingBounds(for: displayID)
+                    if let engine = self.dwindleEngine(for: displayID) {
+                        let frames = engine.adjustSplitRatio(delta: delta, in: tilingBounds)
+                        engine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                    }
                 }
             }
         }
@@ -505,10 +802,27 @@ public final class CompositorDaemon {
                     self.config = newConfig
                     self.stateStore.resetEvaluatedRules()
                     self.animationEngine.config = newConfig
-                    self.bar?.barView.barColors = newConfig.barColors
+                    self.barRegistry.applyConfiguration(
+                        theme: HyprTheme.shared,
+                        barColors: newConfig.barColors
+                    )
+                    self.workspaceManager.updateLayoutConfig(
+                        gapsIn: newConfig.gapsIn,
+                        gapsOut: newConfig.gapsOut,
+                        masterMfact: newConfig.masterMfact,
+                        masterOrientation: MasterOrientation(rawValue: newConfig.masterOrientation.lowercased()) ?? .left,
+                        masterNewOnTop: newConfig.masterNewOnTop
+                    )
                     ClientDecorationLoader.shared.ignoredApps = newConfig.ignoredClientApps
                     self.keyManager.clearBindings()
+                    _ = self.keyManager.registerMouseBinding(
+                        HyprBinding(flags: "m", mod: "ALT", key: "mouse:272", dispatcher: "movewindow")
+                    )
+                    _ = self.keyManager.registerMouseBinding(
+                        HyprBinding(flags: "m", mod: "CTRL", key: "mouse:272", dispatcher: "movewindow")
+                    )
                     self.keyManager.register(bindings: newConfig.bindings)
+                    _ = self.keyManager.restartTap()
                     print("[HyprMac] Successfully reloaded \(newConfig.bindings.count) bindings from \(confPath)")
                 }
             }
@@ -535,11 +849,17 @@ public final class CompositorDaemon {
                 let newConfig = ConfigParser.parseFile(atPath: confPath)
                 self.config = newConfig
                 self.animationEngine.config = newConfig
-                self.bar?.barView.barColors = newConfig.barColors
+                self.barRegistry.applyConfiguration(
+                    theme: HyprTheme.shared,
+                    barColors: newConfig.barColors
+                )
                 ClientDecorationLoader.shared.ignoredApps = newConfig.ignoredClientApps
-                self.bar?.barView.applyTheme()
                 let f = WindowDetector.shared.getFocusedWindow()
-                self.effectsManager.update(focused: f, managedFrames: self.dwindleEngine.currentFrames(), config: newConfig)
+                self.effectsManager.update(
+                    focused: f,
+                    managedFrames: self.workspaceManager.currentFramesAll(),
+                    config: newConfig
+                )
                 print("[HyprMac] Dynamic theme & border colors reloaded from \(confPath)")
             }
         }
@@ -571,7 +891,6 @@ public final class CompositorDaemon {
 
     private func restoreOrphanedParkedWindows() {
         // Restore any orphaned parked windows from prior daemon crashes or restarts
-        let startupTilingBounds = Self.computeTilingBounds()
         let initialScreens = HiddenWindowPlacement.allCGScreens()
         if let windowList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] {
             for item in windowList {
@@ -581,7 +900,10 @@ public final class CompositorDaemon {
                       let boundsDict = item[kCGWindowBounds as String] as? [String: Any],
                       let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
                 if HiddenWindowPlacement.isParkedOrHidden(rect, screens: initialScreens) {
-                    _ = WindowDetector.shared.setWindowFrame(windowID: wid, frame: startupTilingBounds, pid: pid)
+                    let displayID = workspaceManager.displayID(forWindowFrame: rect)
+                        ?? workspaceManager.focusedMonitorID
+                    let bounds = workspaceManager.tilingBounds(for: displayID)
+                    _ = WindowDetector.shared.setWindowFrame(windowID: wid, frame: bounds, pid: pid)
                 }
             }
         }
@@ -590,8 +912,7 @@ public final class CompositorDaemon {
     private func applyInitialTilingIfNeeded() {
         let isTilingLayout = (config.layout.lowercased() == "dwindle" || config.layout.lowercased() == "master")
         if isTilingLayout {
-            let tilingBounds = Self.computeTilingBounds()
-            let eligibleWindows = Self.getEligibleUserWindows(in: tilingBounds, excludingPIDs: [getpid()])
+            let eligibleWindows = eligibleWindowsAcrossDisplays()
             let currentIDs = eligibleWindows.map { $0.windowID }
             if !currentIDs.isEmpty {
                 for w in eligibleWindows {
@@ -599,19 +920,15 @@ public final class CompositorDaemon {
                     if isNew {
                         applyWindowRules(wid: w.windowID, pid: w.pid, appName: w.appName, bundleID: w.bundleID, title: w.title, bounds: w.bounds, isNewWindow: true)
                     }
-                    workspaceManager.assignWindowIfNeeded(wid: w.windowID, pid: w.pid)
+                    let displayID = workspaceManager.displayID(forWindowFrame: w.bounds)
+                        ?? workspaceManager.focusedMonitorID
+                    workspaceManager.assignWindowIfNeeded(wid: w.windowID, pid: w.pid, on: displayID)
                     if !stateStore.isStripped(w.windowID) {
                         applyDecorations(wid: w.windowID)
                     }
                 }
-                let activeIDs = workspaceManager.activeWindowIDs()
-                let activeTiledIDs = activeIDs.filter { !keyManager.isFloating(windowID: $0) && !workspaceManager.isPinned($0) }
-                if config.layout.lowercased() == "master" {
-                    let frames = masterEngine.tileWindows(windowIDs: activeTiledIDs, in: tilingBounds)
-                    masterEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
-                } else {
-                    let frames = dwindleEngine.tileWindows(windowIDs: activeTiledIDs, in: tilingBounds)
-                    dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
+                for displayID in workspaceManager.orderedDisplayIDs() {
+                    _ = retileDisplay(displayID, animated: false)
                 }
             }
         }
@@ -648,12 +965,6 @@ public final class CompositorDaemon {
     }
 
     private func handleApplicationActivated(pid activatedPid: pid_t?, bundleId: String?, localizedName: String?) {
-        // Guard against switch in progress or within 500ms settle window:
-        // internal activations from switchToWorkspace must never trigger an auto-switch or re-suppression.
-        if workspaceManager.isSwitchInProgress(settleInterval: 0.500) {
-            return
-        }
-
         guard let pid = activatedPid, pid > 0, pid != getpid() else { return }
 
         if SessionManager.shared.getCurrentMode() == .hyprMac {
@@ -663,7 +974,7 @@ public final class CompositorDaemon {
         // When Finder activates (e.g. clicking the empty desktop), ensure menubar suppression is active asynchronously without blocking the main thread
         if bundleId == "com.apple.finder" && SessionManager.shared.getCurrentMode() == .hyprMac {
             if !KeybindManager.shared.isMenuBarSuppressed {
-                let barWid = UInt32(HyprBarWindow.shared?.windowNumber ?? self.bar?.windowNumber ?? 0)
+                let barWid = UInt32(self.focusedBar?.windowNumber ?? 0)
                 DispatchQueue.global(qos: .utility).async {
                     _ = try? HyprServerBridge.shared.setMenuBarSuppression(suppress: true, exemptWid: barWid)
                 }
@@ -681,6 +992,11 @@ public final class CompositorDaemon {
         }
         AXProcessObserverPool.shared.observeApplication(pid: pid)
         let rawFocused = WindowDetector.shared.fastFocusedWindow() ?? WindowDetector.shared.getFocusedWindow()
+        if let rawFocused = rawFocused,
+           let rawDisplayID = workspaceManager.displayID(forWindowFrame: rawFocused.bounds),
+           workspaceManager.isSwitchInProgress(on: rawDisplayID) {
+            return
+        }
 
         // 1. Check if the activated application's focused window is minimized and needs unminimizing
         if let f = rawFocused, f.processID == pid {
@@ -704,8 +1020,21 @@ public final class CompositorDaemon {
         // 2. Inspect windows belonging to this activated application PID
         let appWindows = workspaceManager.windowOrder.filter { workspaceManager.getPID(for: $0) == pid }
         guard !appWindows.isEmpty else {
-            reconcileWindows(forceRetile: false)
+            reconcileWindows(
+                forceRetile: false,
+                on: workspaceManager.focusedMonitorID
+            )
             return
+        }
+        let activationBounds = rawFocused?.bounds
+            ?? appWindows.lazy.compactMap {
+                WindowDetector.shared.getWindowBounds(
+                    windowID: $0,
+                    pid: self.workspaceManager.getPID(for: $0)
+                )
+            }.first
+        if let activationBounds = activationBounds {
+            workspaceManager.refreshFocusedMonitor(fromWindowFrame: activationBounds)
         }
 
         // If ALL windows of this application are minimized:
@@ -727,44 +1056,63 @@ public final class CompositorDaemon {
         }
 
         // If that PID already has an active, non-parked window on activeWorkspace, do NOT switch workspaces.
-        let activeWorkspace = workspaceManager.activeWorkspace
-        let windowsOnCurrentWS = nonMinimizedAppWindows.filter { workspaceManager.workspace(for: $0) == activeWorkspace }
+        let activationDisplayID = activationBounds.flatMap {
+            workspaceManager.displayID(forWindowFrame: $0)
+        } ?? workspaceManager.focusedMonitorID
+        if workspaceManager.isSwitchInProgress(on: activationDisplayID) {
+            return
+        }
+        let activeWorkspaceID = workspaceManager.activeWorkspaceID(for: activationDisplayID)
+        let windowsOnCurrentWS = nonMinimizedAppWindows.filter {
+            workspaceManager.workspaceID(for: $0) == activeWorkspaceID
+        }
         for wid in windowsOnCurrentWS {
             if let bounds = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) {
                 if !HiddenWindowPlacement.isParkedOrHidden(bounds) {
-                    reconcileWindows(forceRetile: false)
+                    reconcileWindows(forceRetile: false, on: activationDisplayID)
                     return
                 }
             } else {
-                reconcileWindows(forceRetile: false)
+                reconcileWindows(forceRetile: false, on: activationDisplayID)
                 return
             }
         }
 
         // Only switch if all NON-MINIMIZED windows for that activated PID belong to another workspace targetWS != activeWorkspace
-        let targetWorkspaces = Set(nonMinimizedAppWindows.compactMap { workspaceManager.workspace(for: $0) })
+        let targetWorkspaces = Set(nonMinimizedAppWindows.compactMap { workspaceManager.workspaceID(for: $0) })
         guard !targetWorkspaces.isEmpty else {
-            reconcileWindows(forceRetile: false)
+            reconcileWindows(forceRetile: false, on: activationDisplayID)
             return
         }
 
-        if targetWorkspaces.contains(activeWorkspace) {
-            reconcileWindows(forceRetile: false)
+        if targetWorkspaces.contains(activeWorkspaceID) {
+            reconcileWindows(forceRetile: false, on: activationDisplayID)
             return
         }
 
-        guard targetWorkspaces.count == 1, let targetWS = targetWorkspaces.first, targetWS != activeWorkspace else {
+        guard targetWorkspaces.count == 1,
+              let targetWorkspaceID = targetWorkspaces.first,
+              targetWorkspaceID != activeWorkspaceID else {
             return
         }
 
         // Resolve target window to focus on targetWS
-        let targetWid = workspaceManager.lastFocused(for: targetWS) ?? nonMinimizedAppWindows.first(where: { workspaceManager.workspace(for: $0) == targetWS }) ?? nonMinimizedAppWindows.first
+        let targetWid = workspaceManager.lastFocused(for: targetWorkspaceID)
+            ?? nonMinimizedAppWindows.first {
+                workspaceManager.workspaceID(for: $0) == targetWorkspaceID
+            }
+            ?? nonMinimizedAppWindows.first
         guard let wid = targetWid else { return }
 
         let appName = localizedName ?? WindowDetector.shared.getWindowTitle(windowID: wid, pid: pid) ?? "App"
         let title = WindowDetector.shared.getWindowTitle(windowID: wid, pid: pid) ?? ""
 
-        handleAutoSwitchWorkspace(wid: wid, targetWS: targetWS, appName: appName, title: title)
+        handleAutoSwitchWorkspace(
+            wid: wid,
+            targetWorkspaceID: targetWorkspaceID,
+            appName: appName,
+            title: title
+        )
     }
 
     private func setupMouseMonitoring() {
@@ -782,26 +1130,22 @@ public final class CompositorDaemon {
     }
 
     private func handleMouseEvent(_ event: NSEvent) {
-        guard config.layout.lowercased() == "dwindle" else { return }
+        guard modifierDragWid == nil else { return }
 
         switch event.type {
         case .leftMouseDown:
             let curPt = NSEvent.mouseLocation
-            let rawFocused = WindowDetector.shared.fastFocusedWindow() ?? WindowDetector.shared.getFocusedWindow()
-            if let f = rawFocused {
-                let wid = f.windowID
-                if dwindleEngine.managedWindowSet.contains(wid) && !keyManager.isFloating(windowID: wid) && !keyManager.isFullscreen(windowID: wid) {
-                    let pid = workspaceManager.getPID(for: wid)
-                    draggedWid = wid
-                    dragStartFrame = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) ?? f.bounds
-                    dragStartMousePoint = curPt
-                    isDragging = false
-                } else {
-                    draggedWid = nil
-                    dragStartFrame = nil
-                    dragStartMousePoint = nil
-                    isDragging = false
-                }
+            let cgPoint = currentCGPointerLocation()
+            if let hit = hitTestDraggableWindow(at: cgPoint),
+               let candidateDisplayID = workspaceManager.displayID(forWindow: hit.windowID),
+               workspaceManager.isTiled(hit.windowID, on: candidateDisplayID),
+               !keyManager.isFloating(windowID: hit.windowID),
+               !keyManager.isFullscreen(windowID: hit.windowID) {
+                draggedWid = hit.windowID
+                dragStartFrame = hit.frame
+                dragStartMousePoint = curPt
+                isDragging = false
+                AnimationEngine.shared.cancelAnimation(for: hit.windowID)
             } else {
                 draggedWid = nil
                 dragStartFrame = nil
@@ -822,22 +1166,20 @@ public final class CompositorDaemon {
                 let pid = workspaceManager.getPID(for: wid)
                 if isDragging {
                     let droppedBounds = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) ?? dragStartFrame ?? .zero
-                    let dropCenter = CGPoint(x: droppedBounds.midX, y: droppedBounds.midY)
-                    let currentFrames = dwindleEngine.currentFrames()
-
-                    if let otherWid = dwindleEngine.findWindow(at: dropCenter, excluding: wid) {
-                        let tilingBounds = Self.computeTilingBounds()
-                        let frames = dwindleEngine.swapWindows(windowA: wid, windowB: otherWid, in: tilingBounds)
-                        dwindleEngine.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
-                    } else {
-                        // Window was moved slightly or dropped in empty space: snap back to allocated tiled frame
-                        if let targetFrame = currentFrames[wid] {
-                            _ = WindowDetector.shared.setWindowFrame(windowID: wid, frame: targetFrame, pid: pid)
-                        }
-                    }
+                    let dropAppKitPoint = NSEvent.mouseLocation
+                    let dropCGPoint = currentCGPointerLocation()
+                    _ = workspaceManager.completeWindowDrag(
+                        windowID: wid,
+                        dropAppKitPoint: dropAppKitPoint,
+                        dropCGPoint: dropCGPoint,
+                        currentFrame: droppedBounds
+                    )
+                    barRegistry.updateAllWorkspaceIndicators()
                 } else {
                     // Window clicked or shifted < 8pt. Check if shifted > 2.0pt and snap back
-                    if let targetFrame = dwindleEngine.currentFrames()[wid],
+                    let displayID = workspaceManager.displayID(forWindow: wid)
+                        ?? workspaceManager.focusedMonitorID
+                    if let targetFrame = workspaceManager.currentFrames(on: displayID)[wid],
                        let currentBounds = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) {
                         let diff = max(
                             abs(currentBounds.origin.x - targetFrame.origin.x),
@@ -862,6 +1204,94 @@ public final class CompositorDaemon {
         }
     }
 
+    // MARK: - Modifier + Mouse Drag (Alt/Ctrl + Left Drag)
+
+    private func hitTestDraggableWindow(at cgPoint: CGPoint) -> (windowID: CGWindowID, frame: CGRect)? {
+        // 1. Check active tiled windows across all displays first (zero IPC).
+        for (wid, frame) in workspaceManager.currentFramesAll() {
+            if !isBarWindow(wid) && frame.contains(cgPoint) {
+                return (wid, frame)
+            }
+        }
+        // 2. Fallback to eligible windows (covers floating windows).
+        if let displayID = workspaceManager.displayID(containing: cgPoint) {
+            let eligible = Self.getEligibleUserWindows(in: workspaceManager.fullscreenBounds(for: displayID))
+            if let hit = eligible.first(where: { !isBarWindow($0.windowID) && $0.bounds.contains(cgPoint) }) {
+                return (hit.windowID, hit.bounds)
+            }
+        }
+        return nil
+    }
+
+    private func beginModifierDrag(cgPoint: CGPoint, appKitPoint: CGPoint) {
+        guard let hit = hitTestDraggableWindow(at: cgPoint) else {
+            modifierDragWid = nil
+            return
+        }
+        let wid = hit.windowID
+        guard !keyManager.isFullscreen(windowID: wid),
+              !stateStore.isFullscreen(wid) else {
+            return
+        }
+        let pid = workspaceManager.getPID(for: wid)
+        let startFrame = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) ?? hit.frame
+        modifierDragWid = wid
+        AnimationEngine.shared.cancelAnimation(for: wid)
+        effectsManager.hideOverlay(for: wid)
+        SkyLightBridge.shared.orderWindow(windowID: wid, op: .orderAbove, relativeTo: 0)
+        // The click is swallowed by the event tap, so request focus explicitly.
+        workspaceManager.focusWindow(wid: wid)
+        smoothDragController.begin(
+            windowID: wid,
+            pid: pid,
+            startCGPoint: cgPoint,
+            startFrame: startFrame,
+            useGPUTransform: HyprServerBridge.shared.isAvailable,
+            dragAlpha: 0.88,
+            restoredAlpha: Float(config.windowOpacity)
+        )
+    }
+
+    private func endModifierDrag(cgPoint: CGPoint, appKitPoint: CGPoint) {
+        let completed = smoothDragController.end(finalCGPoint: cgPoint)
+        guard let wid = completed?.windowID ?? modifierDragWid else {
+            modifierDragWid = nil
+            return
+        }
+        modifierDragWid = nil
+
+        let pid = completed?.pid ?? workspaceManager.getPID(for: wid)
+        let droppedFrame = completed?.droppedFrame
+            ?? WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid)
+        let isFloating = keyManager.isFloating(windowID: wid) || stateStore.isFloating(wid)
+
+        SkyLightBridge.shared.disableUpdate()
+        defer { SkyLightBridge.shared.reenableUpdate() }
+
+        if let completed, completed.usedGPUTransform {
+            if isFloating {
+                _ = WindowDetector.shared.setWindowPosition(
+                    windowID: wid,
+                    point: completed.droppedFrame.origin,
+                    pid: pid
+                )
+            }
+            smoothDragController.resetVisualState(
+                windowID: wid,
+                restoredAlpha: completed.restoredAlpha
+            )
+        }
+
+        _ = workspaceManager.completeWindowDrag(
+            windowID: wid,
+            dropAppKitPoint: appKitPoint,
+            dropCGPoint: cgPoint,
+            currentFrame: droppedFrame
+        )
+        barRegistry.updateAllWorkspaceIndicators()
+        updateFocusAndBorders(forceUpdate: true)
+    }
+
     private func setupAccessibilityObservers() {
         let axPool = AXProcessObserverPool.shared
         axPool.onWindowResized = { [weak self] _ in
@@ -872,31 +1302,41 @@ public final class CompositorDaemon {
         }
         axPool.onFocusChanged = { [weak self] pid, maybeWid in
             guard let self = self else { return }
-            let barWid = UInt32(self.bar?.windowNumber ?? 0)
             if let wid = maybeWid, wid > 0,
-               !self.dwindleEngine.managedWindowSet.contains(wid),
+               !self.workspaceManager.isTiled(wid, on: self.displayID(for: wid)),
                !self.keyManager.isFloating(windowID: wid),
-               wid != barWid {
-                self.reconcileWindows(forceRetile: false)
+               !self.isBarWindow(wid) {
+                self.reconcileWindows(forceRetile: false, on: self.displayID(for: wid))
                 return
             }
             if let focused = WindowDetector.shared.getFocusedWindow(),
-               !self.dwindleEngine.managedWindowSet.contains(focused.windowID),
+               !self.workspaceManager.isTiled(
+                    focused.windowID,
+                    on: self.displayID(for: focused.windowID)
+               ),
                !self.keyManager.isFloating(windowID: focused.windowID),
-               focused.windowID != barWid {
-                self.reconcileWindows(forceRetile: false)
+               !self.isBarWindow(focused.windowID) {
+                self.reconcileWindows(
+                    forceRetile: false,
+                    on: self.displayID(for: focused.windowID)
+                )
             } else {
                 self.updateFocusAndBorders(forceUpdate: false)
             }
         }
         axPool.onFocusedWindowChanged = { [weak self] _ in
             guard let self = self else { return }
-            let barWid = UInt32(self.bar?.windowNumber ?? 0)
             if let focused = WindowDetector.shared.getFocusedWindow(),
-               !self.dwindleEngine.managedWindowSet.contains(focused.windowID),
+               !self.workspaceManager.isTiled(
+                    focused.windowID,
+                    on: self.displayID(for: focused.windowID)
+               ),
                !self.keyManager.isFloating(windowID: focused.windowID),
-               focused.windowID != barWid {
-                self.reconcileWindows(forceRetile: false)
+               !self.isBarWindow(focused.windowID) {
+                self.reconcileWindows(
+                    forceRetile: false,
+                    on: self.displayID(for: focused.windowID)
+                )
             } else {
                 self.updateFocusAndBorders(forceUpdate: false)
             }
@@ -923,14 +1363,16 @@ public final class CompositorDaemon {
             guard let self = self else { return }
             if let wid = maybeWid, wid > 0 {
                 self.workspaceManager.setWindowMinimized(wid, minimized: true)
-                let tilingBounds = Self.computeTilingBounds()
-                if self.dwindleEngine.managedWindowSet.contains(wid) {
-                    self.dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
+                let displayID = self.displayID(for: wid)
+                if self.workspaceManager.isTiled(wid, on: displayID) {
+                    self.workspaceManager.removeWindowFromLayoutEngine(wid, on: displayID)
+                    _ = self.retileDisplay(displayID)
                     self.effectsManager.hideOverlay(for: wid)
-                    self.dwindleEngine.applyToSystem(windowFrames: self.dwindleEngine.currentFrames(), bridge: SkyLightBridge.shared)
                 }
             }
-            self.reconcileWindows(forceRetile: false)
+            let displayID = maybeWid.map { self.displayID(for: $0) }
+                ?? self.workspaceManager.focusedMonitorID
+            self.reconcileWindows(forceRetile: false, on: displayID)
         }
         axPool.onWindowDeminiaturized = { [weak self] pid, maybeWid in
             guard let self = self else { return }
@@ -945,18 +1387,20 @@ public final class CompositorDaemon {
                     }
                 }
             }
-            self.reconcileWindows(forceRetile: false)
+            let displayID = maybeWid.map { self.displayID(for: $0) }
+                ?? self.workspaceManager.focusedMonitorID
+            self.reconcileWindows(forceRetile: false, on: displayID)
         }
         axPool.start()
     }
 
     private func handleReactiveWindowEvent(pid: pid_t, maybeWid: CGWindowID?) {
         let axPool = AXProcessObserverPool.shared
-        let barWid = UInt32(bar?.windowNumber ?? 0)
         if let wid = maybeWid, wid > 0 {
-            let isUnmanagedCandidate = !dwindleEngine.managedWindowSet.contains(wid) &&
+            let displayID = displayID(for: wid)
+            let isUnmanagedCandidate = !workspaceManager.isTiled(wid, on: displayID) &&
                                        !keyManager.isFloating(windowID: wid) &&
-                                       wid != barWid &&
+                                       !isBarWindow(wid) &&
                                        !workspaceManager.isMinimized(wid)
             if isUnmanagedCandidate || axPool.hasPendingEnrollments(for: pid) {
                 axPool.schedulePendingEnrollment(pid: pid, windowIDs: [wid])
@@ -978,9 +1422,11 @@ public final class CompositorDaemon {
         bounds: CGRect,
         isNewWindow: Bool
     ) {
+        let ruleContext = workspaceManager.ruleContext(forWindow: wid, bounds: bounds)
+        let ruleDisplayID = ruleContext.displayID
         let isFloating = keyManager.isFloating(windowID: wid) || workspaceManager.isPinned(wid)
-        let currentWs = workspaceManager.workspace(for: wid) ?? workspaceManager.activeWorkspace
-        let tilingBounds = Self.computeTilingBounds()
+        let currentWs = ruleContext.workspace
+        let tilingBounds = self.workspaceManager.tilingBounds(for: ruleDisplayID)
 
         for rule in config.windowRules {
             guard rule.matches(
@@ -995,27 +1441,37 @@ public final class CompositorDaemon {
             case .float:
                 keyManager.setFloating(windowID: wid, floating: true)
                 _ = SkyLightBridge.shared.setWindowTags(windowID: wid, tag0: WindowTags.floating.rawValue)
-                if dwindleEngine.managedWindowSet.contains(wid) {
-                    dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
+                if workspaceManager.isTiled(wid, on: ruleDisplayID) {
+                    workspaceManager.removeWindowFromLayoutEngine(wid, on: ruleDisplayID)
                     effectsManager.hideOverlay(for: wid)
-                    dwindleEngine.applyToSystem(windowFrames: dwindleEngine.currentFrames(), bridge: SkyLightBridge.shared)
+                    _ = retileDisplay(ruleDisplayID)
                 }
 
             case .tile:
                 keyManager.setFloating(windowID: wid, floating: false)
                 _ = SkyLightBridge.shared.clearWindowTags(windowID: wid, tag0: WindowTags.floating.rawValue)
-                if !dwindleEngine.managedWindowSet.contains(wid) && workspaceManager.workspace(for: wid) == workspaceManager.activeWorkspace {
-                    dwindleEngine.addWindow(windowID: wid, in: tilingBounds)
-                    dwindleEngine.applyToSystem(windowFrames: dwindleEngine.currentFrames(), bridge: SkyLightBridge.shared)
+                if !workspaceManager.isTiled(wid, on: ruleDisplayID) &&
+                    workspaceManager.workspaceID(for: wid) == workspaceManager.activeWorkspaceID(for: ruleDisplayID) {
+                    _ = retileDisplay(ruleDisplayID)
                 }
 
             case .workspace(let num, let silent):
                 if num > 0 && num <= 9 && isNewWindow {
-                    workspaceManager.assignWindow(wid: wid, to: num, pid: pid)
-                    if !silent && num != workspaceManager.activeWorkspace {
-                        workspaceManager.switchToWorkspace(num)
-                        bar?.updateActiveWorkspace(num)
-                    } else if silent && num != workspaceManager.activeWorkspace {
+                    let targetDisplayID = workspaceManager.targetDisplayForWorkspaceAssignment(
+                        num,
+                        resolvedDisplayID: ruleDisplayID
+                    ) ?? ruleDisplayID
+                    workspaceManager.assignWindow(
+                        wid: wid,
+                        to: num,
+                        on: targetDisplayID,
+                        pid: pid
+                    )
+                    if !silent && num != workspaceManager.activeWorkspace(for: targetDisplayID) {
+                        workspaceManager.setFocusedMonitor(targetDisplayID)
+                        workspaceManager.switchToWorkspace(number: num, on: targetDisplayID)
+                        barRegistry.updateAllWorkspaceIndicators()
+                    } else if silent && num != workspaceManager.activeWorkspace(for: targetDisplayID) {
                         workspaceManager.hideWindow(wid: wid)
                         effectsManager.hideOverlay(for: wid)
                     }
@@ -1025,10 +1481,10 @@ public final class CompositorDaemon {
                 if isNewWindow {
                     keyManager.setFloating(windowID: wid, floating: true)
                     workspaceManager.moveWindowToSpecialWorkspace(wid, name: name, silent: silent, screenBounds: tilingBounds)
-                    if dwindleEngine.managedWindowSet.contains(wid) {
-                        dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
+                    if workspaceManager.isTiled(wid, on: ruleDisplayID) {
+                        workspaceManager.removeWindowFromLayoutEngine(wid, on: ruleDisplayID)
                         effectsManager.hideOverlay(for: wid)
-                        dwindleEngine.applyToSystem(windowFrames: dwindleEngine.currentFrames(), bridge: SkyLightBridge.shared)
+                        _ = retileDisplay(ruleDisplayID)
                     }
                 }
 
@@ -1040,7 +1496,8 @@ public final class CompositorDaemon {
 
             case .center:
                 let curBounds = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) ?? bounds
-                let screen = NSScreen.main?.visibleFrame ?? NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+                let displayID = ruleDisplayID
+                let screen = workspaceManager.outputsByDisplayID[displayID]?.visibleFrame ?? tilingBounds
                 let x = screen.origin.x + max(0, (screen.width - curBounds.width) / 2.0)
                 let y = screen.origin.y + max(0, (screen.height - curBounds.height) / 2.0)
                 let newFrame = CGRect(x: x, y: y, width: curBounds.width, height: curBounds.height)
@@ -1098,15 +1555,21 @@ public final class CompositorDaemon {
 
     private func handleUnminimize(wid: CGWindowID, pid: pid_t?) {
         guard wid > 0 else { return }
-        let tilingBounds = Self.computeTilingBounds()
-        workspaceManager.assignWindow(wid: wid, to: workspaceManager.activeWorkspace, pid: pid)
-        workspaceManager.setWindowMinimized(wid, minimized: false)
-        if !keyManager.isFloating(windowID: wid) && config.layout.lowercased() == "dwindle" {
-            dwindleEngine.addWindow(windowID: wid, in: tilingBounds)
+        let currentBounds = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid)
+            ?? workspaceManager.storedFrame(for: wid)
+        let targetDisplayID = currentBounds.flatMap { workspaceManager.displayID(forWindowFrame: $0) }
+            ?? workspaceManager.focusedMonitorID
+        let tilingBounds = workspaceManager.tilingBounds(for: targetDisplayID)
+        _ = workspaceManager.unminimizeWindow(
+            wid: wid,
+            on: targetDisplayID,
+            pid: pid
+        )
+        if !keyManager.isFloating(windowID: wid) {
+            _ = retileDisplay(targetDisplayID, bounds: tilingBounds)
             if !stateStore.isStripped(wid) {
                 applyDecorations(wid: wid)
             }
-            dwindleEngine.applyToSystem(windowFrames: dwindleEngine.currentFrames(), bridge: SkyLightBridge.shared)
         } else {
             let cur = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) ?? .zero
             if HiddenWindowPlacement.isParkedOrHidden(cur) || cur.width < 100 || cur.height < 100 {
@@ -1121,143 +1584,202 @@ public final class CompositorDaemon {
         }
         workspaceManager.focusWindow(wid: wid)
         let f = WindowDetector.shared.getFocusedWindow()
-        effectsManager.update(focused: f, managedFrames: dwindleEngine.currentFrames(), config: config)
+        effectsManager.update(
+            focused: f,
+            managedFrames: workspaceManager.currentFramesAll(),
+            config: config
+        )
         if let focused = f {
-            bar?.updateActiveWindow(title: focused.title, app: focused.appName)
+            let focusedDisplayID = displayID(for: focused.windowID)
+            barRegistry.updateActiveWindow(
+                for: focusedDisplayID,
+                content: BarWindowContent(
+                    title: focused.title,
+                    appName: focused.appName,
+                    windowID: focused.windowID,
+                    bounds: focused.bounds
+                )
+            )
         }
     }
 
-    private func handleAutoSwitchWorkspace(wid: CGWindowID, targetWS: Int, appName: String, title: String) {
-        guard wid > 0, targetWS >= 1 && targetWS <= 9, targetWS != workspaceManager.activeWorkspace else { return }
-        workspaceManager.switchToWorkspace(targetWS)
+    private func handleAutoSwitchWorkspace(
+        wid: CGWindowID,
+        targetWorkspaceID: WorkspaceID,
+        appName: String,
+        title: String
+    ) {
+        guard wid > 0, targetWorkspaceID.isValid else { return }
+        let targetDisplayID = targetWorkspaceID.displayID
+        workspaceManager.setFocusedMonitor(targetDisplayID)
+        workspaceManager.switchToWorkspace(
+            number: targetWorkspaceID.number,
+            on: targetDisplayID
+        )
         workspaceManager.focusWindow(wid: wid)
-        bar?.updateActiveWorkspace(targetWS)
+        barRegistry.updateAllWorkspaceIndicators()
         if !title.isEmpty {
-            bar?.updateActiveWindow(title: title, app: appName)
+            barRegistry.updateActiveWindow(
+                for: targetDisplayID,
+                content: BarWindowContent(
+                    title: title,
+                    appName: appName,
+                    windowID: wid,
+                    bounds: WindowDetector.shared.getWindowBounds(
+                        windowID: wid,
+                        pid: workspaceManager.getPID(for: wid)
+                    )
+                )
+            )
         }
     }
 
     private func syncBarFullscreenState() {
-        guard let bar = self.bar else { return }
-        let activeWS = workspaceManager.activeWorkspace
-        let activeWindows = workspaceManager.windowOrder.filter {
-            workspaceManager.workspace(for: $0) == activeWS &&
-            !workspaceManager.isMinimized($0) &&
-            WindowDetector.shared.isWindowAlive(windowID: $0)
+        guard !barRegistry.allBars.isEmpty else { return }
+        let focused = WindowDetector.shared.fastFocusedWindow() ?? WindowDetector.shared.getFocusedWindow()
+        let focusedDisplayID = focused.flatMap {
+            workspaceManager.displayID(forWindowFrame: $0.bounds)
         }
 
-        var isActiveFullscreen = false
-        for wid in activeWindows {
-            if keyManager.isFullscreen(windowID: wid) ||
-               WindowDetector.shared.isWindowNativeFullscreen(windowID: wid, pid: workspaceManager.getPID(for: wid)) {
-                isActiveFullscreen = true
-                break
+        for displayID in workspaceManager.orderedDisplayIDs() {
+            let activeWorkspaceID = workspaceManager.activeWorkspaceID(for: displayID)
+            let activeWindows = workspaceManager.windowOrder.filter {
+                workspaceManager.workspaceID(for: $0) == activeWorkspaceID &&
+                !workspaceManager.isMinimized($0) &&
+                WindowDetector.shared.isWindowAlive(windowID: $0)
             }
-        }
 
-        if !isActiveFullscreen {
-            if let focused = WindowDetector.shared.fastFocusedWindow() ?? WindowDetector.shared.getFocusedWindow() {
-                if focused.windowID != CGWindowID(bar.windowNumber) &&
-                   WindowDetector.shared.isWindowNativeFullscreen(windowID: focused.windowID, pid: focused.processID) {
-                    isActiveFullscreen = true
-                }
+            var isActiveFullscreen = activeWindows.contains { wid in
+                keyManager.isFullscreen(windowID: wid) ||
+                WindowDetector.shared.isWindowNativeFullscreen(
+                    windowID: wid,
+                    pid: workspaceManager.getPID(for: wid)
+                )
             }
-        }
 
-        bar.setFullscreenAutoHide(isActiveFullscreen, animated: true)
+            if !isActiveFullscreen,
+               focusedDisplayID == displayID,
+               let focused,
+               !isBarWindow(focused.windowID) {
+                isActiveFullscreen = WindowDetector.shared.isWindowNativeFullscreen(
+                    windowID: focused.windowID,
+                    pid: focused.processID
+                )
+            }
+
+            barRegistry.setFullscreenAutoHide(
+                isActiveFullscreen,
+                on: displayID,
+                animated: true
+            )
+        }
     }
 
     private func updateFocusAndBorders(forceUpdate: Bool) {
-        guard let bar = self.bar else { return }
-        let barWid = CGWindowID(bar.windowNumber)
+        guard !barRegistry.allBars.isEmpty else { return }
         let rawFocused = WindowDetector.shared.getFocusedWindow()
-        let isBarOrBorder = rawFocused != nil && (rawFocused!.windowID == barWid)
+        let isBarOrBorder = rawFocused.map { isBarWindow($0.windowID) } ?? false
         let isParked = rawFocused != nil && HiddenWindowPlacement.isParkedOrHidden(rawFocused!.bounds)
         let focusedCandidate = (isBarOrBorder || isParked) ? nil : rawFocused
 
-        // Ensure non-standard windows (popups/dropdowns) do not receive borders.
-        let focused: FocusedWindowInfo?
-        if let fc = focusedCandidate {
-            if dwindleEngine.managedWindowSet.contains(fc.windowID) {
-                focused = fc
-            } else if let mainWid = dwindleEngine.managedWindowOrder.first(where: { workspaceManager.getPID(for: $0) == fc.processID }) {
-                if let mainBounds = WindowDetector.shared.getWindowBounds(windowID: mainWid, pid: fc.processID) {
-                    focused = FocusedWindowInfo(
-                        windowID: mainWid,
-                        processID: fc.processID,
-                        appName: fc.appName,
-                        title: fc.title,
-                        bounds: mainBounds,
-                        appkitFrame: WindowDetector.shared.convertToAppKitFrame(cgRect: mainBounds),
-                        bundleID: fc.bundleID
-                    )
-                } else {
-                    focused = nil
-                }
-            } else {
-                focused = nil
+        let focusResolution = focusedCandidate.flatMap {
+            workspaceManager.resolveFocus(
+                windowID: $0.windowID,
+                bounds: $0.bounds,
+                pid: $0.processID
+            )
+        }
+        if let resolution = focusResolution {
+            let previousMonitorID = workspaceManager.focusedMonitorID
+            _ = workspaceManager.setFocusedMonitor(resolution.displayID)
+            if workspaceManager.focusedMonitorID != previousMonitorID {
+                barRegistry.updateAllWorkspaceIndicators()
+                syncBarFullscreenState()
             }
-        } else {
-            focused = nil
         }
 
-        let currentFocusedWid = focused?.windowID ?? 0
-        let currentFocusedFrame = focused?.appkitFrame ?? .zero
+        let focusedForEffects: FocusedWindowInfo?
+        if let realFocused = focusedCandidate,
+           let resolution = focusResolution,
+           let tiledWindowID = resolution.tiledWindowID {
+            if tiledWindowID == realFocused.windowID {
+                focusedForEffects = realFocused
+            } else if let bounds = WindowDetector.shared.getWindowBounds(
+                windowID: tiledWindowID,
+                pid: realFocused.processID
+            ) {
+                focusedForEffects = FocusedWindowInfo(
+                    windowID: tiledWindowID,
+                    processID: realFocused.processID,
+                    appName: realFocused.appName,
+                    title: realFocused.title,
+                    bounds: bounds,
+                    appkitFrame: WindowDetector.shared.convertToAppKitFrame(cgRect: bounds),
+                    bundleID: realFocused.bundleID
+                )
+            } else {
+                focusedForEffects = nil
+            }
+        } else {
+            focusedForEffects = nil
+        }
+
+        let currentFocusedWid = focusedForEffects?.windowID ?? 0
+        let currentFocusedFrame = focusedForEffects?.appkitFrame ?? .zero
 
         if currentFocusedWid != lastWid || currentFocusedFrame != lastFrame || forceUpdate {
             lastWid = currentFocusedWid
             lastFrame = currentFocusedFrame
-            effectsManager.update(focused: focused, managedFrames: dwindleEngine.currentFrames(), config: config)
+            effectsManager.update(
+                focused: focusedForEffects,
+                managedFrames: workspaceManager.currentFramesAll(),
+                config: config
+            )
         }
 
-        if let focused = focused {
-            if workspaceManager.workspace(for: focused.windowID) == workspaceManager.activeWorkspace {
-                workspaceManager.setLastFocused(focused.windowID, for: workspaceManager.activeWorkspace)
+        if let realFocused = focusedCandidate,
+           let resolution = focusResolution {
+            let focusedDisplayID = resolution.displayID
+            if let focusedWorkspaceID = workspaceManager.workspaceID(for: realFocused.windowID) {
+                workspaceManager.setLastFocused(realFocused.windowID, for: focusedWorkspaceID)
             }
-            if focused.title != lastTitle {
-                lastTitle = focused.title
-                bar.updateActiveWindow(title: focused.title, app: focused.appName)
-            }
+            barRegistry.updateActiveWindow(
+                for: focusedDisplayID,
+                content: BarWindowContent(
+                    title: realFocused.title,
+                    appName: realFocused.appName,
+                    windowID: realFocused.windowID,
+                    bounds: realFocused.bounds
+                )
+            )
         }
         syncBarFullscreenState()
     }
 
-    private func reconcileWindows(forceRetile: Bool) {
-        let now = ProcessInfo.processInfo.systemUptime
-        let lastSwitch = max(transitionTracker.lastWorkspaceSwitchTime, workspaceManager.lastWorkspaceSwitchTime)
-        let isSettleWindow = (now - lastSwitch) < 0.500 || workspaceManager.isSwitchInProgress(settleInterval: 0.500)
-        guard config.layout.lowercased() == "dwindle" else { return }
+    private func reconcileWindows(
+        forceRetile: Bool,
+        on affectedDisplayID: CGDirectDisplayID? = nil
+    ) {
+        // AX reports every intermediate window move. Reconciling mid-gesture
+        // would immediately snap the dragged window back into its tiled slot.
+        if Self.shouldDeferReconciliation(
+            forceRetile: forceRetile,
+            activeDragWindowID: activeDragWindowID
+        ) {
+            return
+        }
+
         let snapshot = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]
         let pendingEnrollments = AXProcessObserverPool.shared.pendingEnrollmentSnapshot()
         let pendingWindowIDs = Set(pendingEnrollments.map(\.windowID))
-
-        if isSettleWindow {
-            // During a workspace-switch settle window, enrollment is an idempotent SSOT insert
-            // and must still run so windows created during the switch are not lost, while
-            // tiling/frame mutation writes remain deferred to the next full pass.
-            guard !pendingEnrollments.isEmpty else { return }
-            let eligibleWindows = Self.getEligibleUserWindows(in: Self.computeTilingBounds(), excludingPIDs: [getpid()], windowListSnapshot: snapshot, pendingWindowIDs: pendingWindowIDs)
-            var enrolled: [(pid: pid_t, windowID: CGWindowID)] = []
-            for w in eligibleWindows where pendingWindowIDs.contains(w.windowID) {
-                if workspaceManager.workspace(for: w.windowID) == nil {
-                    workspaceManager.assignWindow(wid: w.windowID, to: workspaceManager.activeWorkspace, pid: w.pid)
-                } else {
-                    workspaceManager.assignWindowIfNeeded(wid: w.windowID, pid: w.pid)
-                }
-                enrolled.append((pid: w.pid, windowID: w.windowID))
-            }
-            AXProcessObserverPool.shared.completePendingEnrollment(enrolled)
-            return
-        }
 
         AXProcessObserverPool.shared.isSuppressingTilingEvents = true
         defer { AXProcessObserverPool.shared.isSuppressingTilingEvents = false }
 
         var framesChanged = false
-        let tilingBounds = Self.computeTilingBounds()
 
         // Unpark any orphaned windows alive in WindowServer that are not tracked in an inactive workspace
-        let allScreens = HiddenWindowPlacement.allCGScreens()
+        let allScreens = workspaceManager.cachedCGScreenFrames()
         if let windowList = snapshot {
             for item in windowList {
                 guard let wid = item[kCGWindowNumber as String] as? CGWindowID, wid > 0,
@@ -1266,15 +1788,23 @@ public final class CompositorDaemon {
                       let boundsDict = item[kCGWindowBounds as String] as? [String: Any],
                       let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
                 if HiddenWindowPlacement.isParkedOrHidden(rect, screens: allScreens) {
-                    let ws = workspaceManager.workspace(for: wid)
-                    if ws == nil || ws == workspaceManager.activeWorkspace {
-                        _ = WindowDetector.shared.setWindowFrame(windowID: wid, frame: tilingBounds, pid: pid)
+                    let workspaceID = workspaceManager.workspaceID(for: wid)
+                    let fallbackDisplayID = workspaceID?.displayID
+                        ?? workspaceManager.displayID(forWindowFrame: rect)
+                        ?? workspaceManager.focusedMonitorID
+                    if let targetBounds = workspaceManager.unparkFrame(
+                        forHiddenWindow: wid,
+                        fallbackDisplayID: fallbackDisplayID
+                    ) {
+                        _ = WindowDetector.shared.setWindowFrame(windowID: wid, frame: targetBounds, pid: pid)
                     }
                 }
             }
         }
-        let eligibleWindows = Self.getEligibleUserWindows(in: tilingBounds, excludingPIDs: [getpid()], windowListSnapshot: snapshot, pendingWindowIDs: pendingWindowIDs)
-        let currentIDs = eligibleWindows.map { $0.windowID }
+        let eligibleWindows = eligibleWindowsAcrossDisplays(
+            windowListSnapshot: snapshot,
+            pendingWindowIDs: pendingWindowIDs
+        )
 
         // Auto-assign any newly discovered window to active workspace with PID
         for w in eligibleWindows {
@@ -1282,10 +1812,22 @@ public final class CompositorDaemon {
             if isNew {
                 applyWindowRules(wid: w.windowID, pid: w.pid, appName: w.appName, bundleID: w.bundleID, title: w.title, bounds: w.bounds, isNewWindow: true)
             }
-            if workspaceManager.workspace(for: w.windowID) == nil {
-                workspaceManager.assignWindow(wid: w.windowID, to: workspaceManager.activeWorkspace, pid: w.pid)
+            if workspaceManager.workspaceID(for: w.windowID) == nil {
+                let displayID = workspaceManager.displayID(forWindowFrame: w.bounds)
+                    ?? workspaceManager.focusedMonitorID
+                workspaceManager.assignWindow(
+                    wid: w.windowID,
+                    to: workspaceManager.activeWorkspace(for: displayID),
+                    on: displayID,
+                    pid: w.pid
+                )
             } else {
-                workspaceManager.assignWindowIfNeeded(wid: w.windowID, pid: w.pid)
+                workspaceManager.assignWindowIfNeeded(
+                    wid: w.windowID,
+                    pid: w.pid,
+                    on: workspaceManager.displayID(forWindowFrame: w.bounds)
+                        ?? workspaceManager.focusedMonitorID
+                )
             }
             if !stateStore.isStripped(w.windowID) {
                 applyDecorations(wid: w.windowID)
@@ -1296,96 +1838,132 @@ public final class CompositorDaemon {
             pendingEnrollments.filter { eligibleWindowIDs.contains($0.windowID) }
         )
 
-        // Check minimization status for each managed window in workspaceManager
-        var minimizedChanged = false
-        for wid in workspaceManager.windowOrder {
-            let pid = workspaceManager.getPID(for: wid)
-            // Convergence is one-directional: a confirmed minimized window is pulled out of the
-            // layout. The reverse is never inferred from polling here. Accessibility answers
-            // .visible for a few frames after a minimize request returns success, so
-            // "stored minimized && AX visible" is not proof that the user restored the window;
-            // restores are event-driven (AXWindowDeminiaturized, app activation).
-            if WindowDetector.shared.minimizedState(windowID: wid, pid: pid) == .minimized {
-                workspaceManager.setWindowMinimized(wid, minimized: true)
-                if dwindleEngine.managedWindowSet.contains(wid) {
-                    dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
-                    effectsManager.hideOverlay(for: wid)
-                    minimizedChanged = true
+        var displaysNeedingRetile = Set<CGDirectDisplayID>()
+        let activeDisplaysForMinimizeCheck = affectedDisplayID.map { [$0] } ?? workspaceManager.orderedDisplayIDs()
+        for displayID in activeDisplaysForMinimizeCheck {
+            for wid in workspaceManager.activeWindowIDs(on: displayID) {
+                let pid = workspaceManager.getPID(for: wid)
+                if WindowDetector.shared.minimizedState(windowID: wid, pid: pid) == .minimized {
+                    workspaceManager.setWindowMinimized(wid, minimized: true)
+                    if workspaceManager.managedWindowIDs(on: displayID).contains(wid) {
+                        workspaceManager.removeWindowFromLayoutEngine(wid, on: displayID)
+                        effectsManager.hideOverlay(for: wid)
+                        displaysNeedingRetile.insert(displayID)
+                    }
                 }
             }
         }
 
-        // Query all physical windows alive in macOS WindowServer
         let allAliveWindowIDs = WindowDetector.shared.getAllAliveWindowIDs(fromSnapshot: snapshot)
         WindowDetector.shared.pruneCache(aliveWindowIDs: allAliveWindowIDs)
         stateStore.prune(aliveWindowIDs: allAliveWindowIDs)
-        // Symmetric cleanup: pending identities whose windows are gone can never enroll.
         AXProcessObserverPool.shared.prunePendingEnrollments(aliveWindowIDs: allAliveWindowIDs)
 
-        // Purge dead windows across all workspaces
         for wid in workspaceManager.windowOrder {
             if !allAliveWindowIDs.contains(wid) {
+                let displayID = workspaceManager.displayID(forWindow: wid)
+                    ?? workspaceManager.focusedMonitorID
+                workspaceManager.removeWindowFromLayoutEngine(wid, on: displayID)
                 workspaceManager.removeWindow(wid: wid)
-                dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
                 effectsManager.hideOverlay(for: wid)
                 WindowDetector.shared.invalidateWindow(windowID: wid)
             }
         }
 
-        // Filter eligible windows using WorkspaceManager so only windows
-        // belonging to the active workspace are tiled by DwindleEngine
-        let activeIDs = workspaceManager.activeWindowIDs()
-        let activeManagedSet = Set(activeIDs)
-        let activeCurrentIDs = currentIDs.filter { activeManagedSet.contains($0) && !keyManager.isFloating(windowID: $0) && !workspaceManager.isPinned($0) }
-        let currentSet = Set(activeCurrentIDs)
-
-        if minimizedChanged || currentSet != dwindleEngine.managedWindowSet || forceRetile {
-            let closedWindows = dwindleEngine.managedWindowSet.subtracting(currentSet)
-            let openedWindows = currentSet.subtracting(dwindleEngine.managedWindowSet)
-
-            for wid in closedWindows {
-                dwindleEngine.removeWindow(windowID: wid, in: tilingBounds)
-                effectsManager.hideOverlay(for: wid)
-                AnimationEngine.shared.cancelAnimation(for: wid)
-                if !allAliveWindowIDs.contains(wid) {
-                    workspaceManager.removeWindow(wid: wid)
-                    stateStore.setStripped(wid, stripped: false)
-                }
-            }
-
-            let openedInOrder = activeCurrentIDs.filter { openedWindows.contains($0) }
-            for wid in openedInOrder {
-                dwindleEngine.addWindow(windowID: wid, in: tilingBounds)
-                if !stateStore.isStripped(wid) {
-                    applyDecorations(wid: wid)
-                }
-            }
-
-            let frames = dwindleEngine.currentFrames()
-            dwindleEngine.applyToSystem(windowFrames: frames, newlyAddedWindows: openedWindows, bridge: SkyLightBridge.shared)
-            framesChanged = true
+        if forceRetile {
+            _ = workspaceManager.convergeWindowVisibilityForCurrentTopology()
         }
 
-        // Reconcile frames if shifted
-        let snapped = dwindleEngine.reconcileFrames(
-            threshold: 2.0,
-            isFloating: {
-                keyManager.isFloating(windowID: $0) ||
-                keyManager.isFullscreen(windowID: $0) ||
-                WindowDetector.shared.isWindowNativeFullscreen(windowID: $0, pid: workspaceManager.getPID(for: $0))
-            },
-            boundsProvider: { WindowDetector.shared.getWindowBounds(windowID: $0, pid: workspaceManager.getPID(for: $0)) },
-            frameSetter: { wid, frame in
-                let pid = workspaceManager.getPID(for: wid)
+        let displayIDs = affectedDisplayID.map { [$0] } ?? workspaceManager.orderedDisplayIDs()
+        for displayID in displayIDs {
+            if !forceRetile && workspaceManager.isSwitchInProgress(on: displayID) {
+                continue
+            }
+
+            let activeIDs = workspaceManager.activeWindowIDs(on: displayID)
+            let activeTiledIDs = activeIDs.filter {
+                !keyManager.isFloating(windowID: $0) &&
+                !workspaceManager.isPinned($0) &&
+                !workspaceManager.isInSpecialWorkspace($0)
+            }
+            let desiredSet = Set(activeTiledIDs)
+            let currentSet = workspaceManager.managedWindowIDs(on: displayID)
+            let mustRetile = forceRetile
+                || displaysNeedingRetile.contains(displayID)
+                || desiredSet != currentSet
+
+            if mustRetile {
+                let closedWindows = currentSet.subtracting(desiredSet)
+                let openedWindows = desiredSet.subtracting(currentSet)
+                for wid in closedWindows {
+                    effectsManager.hideOverlay(for: wid)
+                    AnimationEngine.shared.cancelAnimation(for: wid)
+                }
+                for wid in activeTiledIDs where openedWindows.contains(wid) {
+                    if !stateStore.isStripped(wid) {
+                        applyDecorations(wid: wid)
+                    }
+                }
+                _ = workspaceManager.retileMonitor(
+                    displayID,
+                    apply: true,
+                    animated: false,
+                    newlyAddedWindows: openedWindows
+                )
+                framesChanged = true
+            }
+
+            let isFloating: (CGWindowID) -> Bool = {
+                self.activeDragWindowID == $0 ||
+                self.keyManager.isFloating(windowID: $0) ||
+                self.keyManager.isFullscreen(windowID: $0) ||
+                self.stateStore.isFullscreen($0) ||
+                WindowDetector.shared.isWindowNativeFullscreen(
+                    windowID: $0,
+                    pid: self.workspaceManager.getPID(for: $0)
+                )
+            }
+            let boundsProvider: (CGWindowID) -> CGRect? = {
+                WindowDetector.shared.getWindowBounds(
+                    windowID: $0,
+                    pid: self.workspaceManager.getPID(for: $0)
+                )
+            }
+            let frameSetter: (CGWindowID, CGRect) -> Void = { wid, frame in
+                let pid = self.workspaceManager.getPID(for: wid)
                 _ = WindowDetector.shared.setWindowFrame(windowID: wid, frame: frame, pid: pid)
             }
-        )
-        if !snapped.isEmpty {
-            framesChanged = true
+            let snapped: [CGWindowID]
+            switch workspaceManager.layoutTarget(for: displayID) {
+            case .dwindle:
+                snapped = dwindleEngine(for: displayID)?.reconcileFrames(
+                    threshold: 2.0,
+                    isFloating: isFloating,
+                    boundsProvider: boundsProvider,
+                    frameSetter: frameSetter
+                ) ?? []
+            case .master:
+                snapped = masterEngine(for: displayID)?.reconcileFrames(
+                    threshold: 2.0,
+                    isFloating: isFloating,
+                    boundsProvider: boundsProvider,
+                    frameSetter: frameSetter
+                ) ?? []
+            }
+            if !snapped.isEmpty {
+                framesChanged = true
+            }
         }
 
         updateFocusAndBorders(forceUpdate: framesChanged)
         syncBarFullscreenState()
+    }
+
+    nonisolated static func shouldDeferReconciliation(
+        forceRetile: Bool,
+        activeDragWindowID: CGWindowID?
+    ) -> Bool {
+        !forceRetile && activeDragWindowID != nil
     }
 
     // MARK: - Graceful Shutdown
@@ -1421,7 +1999,7 @@ public final class CompositorDaemon {
                 self.sigtermSource?.cancel()
                 self.sigtermSource = nil
 
-                self.bar?.hideBar()
+                self.barRegistry.hideAllBars()
                 self.effectsManager.hideAll()
                 self.animationEngine.cancelAll()
                 self.keyManager.stop()
@@ -1451,13 +2029,19 @@ public final class CompositorDaemon {
 // MARK: - Global Convenience Forwarders
 
 @MainActor
-public func computeTilingBounds(bar: HyprBarWindow? = nil) -> CGRect {
-    CompositorDaemon.computeTilingBounds(bar: bar)
+public func computeTilingBounds(
+    displayID: CGDirectDisplayID? = nil,
+    bar: HyprBarWindow? = nil
+) -> CGRect {
+    CompositorDaemon.computeTilingBounds(displayID: displayID, bar: bar)
 }
 
 @MainActor
-public func computeFullscreenBounds(bar: HyprBarWindow? = nil) -> CGRect {
-    CompositorDaemon.computeFullscreenBounds(bar: bar)
+public func computeFullscreenBounds(
+    displayID: CGDirectDisplayID? = nil,
+    bar: HyprBarWindow? = nil
+) -> CGRect {
+    CompositorDaemon.computeFullscreenBounds(displayID: displayID, bar: bar)
 }
 
 @MainActor

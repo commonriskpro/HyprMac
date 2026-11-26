@@ -248,13 +248,22 @@ Windows automatically tile in organic binary-tree spirals according to aspect ra
 
 When no `hyprland.conf` is present, HyprMac registers a default desktop profile with `Alt + 1..9` workspace switching, `Alt + Shift + 1..9` window moves, directional focus, window swapping, fullscreen, floating, and last-workspace switching. `Symbols Nerd Font Mono` is bundled with the app so bar glyphs render without a separate font installation.
 
+Workspace and window commands are pointer-aware:
+- Every monitor has its own workspaces `1..9`; the same number can be active on multiple monitors at once.
+- `Alt + N` switches workspace `N` only on the monitor under the pointer.
+- `Alt + Shift + N` moves the active window to workspace `N` on the monitor under the pointer, even when another monitor already has workspace `N`.
+- `Alt + Ctrl + M` (`movewindow, mon:mouse`) moves the active window to the active workspace of the monitor under the pointer and follows it.
+- To move the active window to the monitor under the pointer without changing that monitor's active workspace, use `Alt + Ctrl + M`. The window joins the destination monitor's current workspace.
+- If the pointer is outside every display, pointer-specific workspace commands are no-ops rather than guessing a fallback monitor.
+- Special workspaces remain global by name in this pass; numbered workspaces are monitor-local.
+
 <p align="center">
   <img src="assets/showcase/01_dwindle_tiling.png" alt="Dwindle Tiling on macOS" width="850"/>
 </p>
 
 ### 📊 HyprBar (Waybar for macOS)
 Three independent floating translucent glass capsules rendered with native AppKit and behind-window blur:
-- **Left Island**: Japanese Kanji workspaces (`一` to `六`) with active indicator pill and compact active window title/icon.
+- **Left Island**: Japanese Kanji workspaces (`一` to `九`, corresponding to `1..9`) with active indicator pill and compact active window title/icon.
 - **Center Island**: Battery telemetry & charging indicator, live clock & day, and system volume level.
 - **Right Island**: Notification center badge, Wi-Fi SSID, live hardware telemetry (CPU & RAM load), and Wlogout power menu launcher.
 

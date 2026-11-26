@@ -28,6 +28,30 @@ public enum Direction: String, Sendable, CaseIterable {
     }
 }
 
+/// Input snapshot captured synchronously in the event-tap callback.
+public struct PointerBindingContext: Sendable {
+    public let appKitLocation: CGPoint
+    public let focusedWindow: FocusedWindowInfo?
+    public let focusCaptureRequested: Bool
+    public let topology: PointerTopologyCapture?
+
+    public init(
+        appKitLocation: CGPoint,
+        focusedWindow: FocusedWindowInfo?,
+        focusCaptureRequested: Bool = false,
+        topology: PointerTopologyCapture? = nil
+    ) {
+        self.appKitLocation = appKitLocation
+        self.focusedWindow = focusedWindow
+        self.focusCaptureRequested = focusCaptureRequested
+        self.topology = topology
+    }
+
+    public var failedFocusCapture: Bool {
+        focusCaptureRequested && focusedWindow == nil
+    }
+}
+
 /// Registered keybinding model.
 public struct KeyBinding: Sendable {
     public let id: UUID
@@ -37,6 +61,8 @@ public struct KeyBinding: Sendable {
     public let allowAutorepeat: Bool
     public let description: String
     public let action: @Sendable () -> Void
+    public let pointerAction: (@Sendable (PointerBindingContext) -> Void)?
+    public let capturesFocusedWindow: Bool
 
     public init(
         id: UUID = UUID(),
@@ -45,7 +71,9 @@ public struct KeyBinding: Sendable {
         isExclusive: Bool = true,
         allowAutorepeat: Bool = false,
         description: String = "",
-        action: @escaping @Sendable () -> Void
+        action: @escaping @Sendable () -> Void,
+        pointerAction: (@Sendable (PointerBindingContext) -> Void)? = nil,
+        capturesFocusedWindow: Bool = true
     ) {
         self.id = id
         self.flags = flags
@@ -54,6 +82,8 @@ public struct KeyBinding: Sendable {
         self.allowAutorepeat = allowAutorepeat
         self.description = description
         self.action = action
+        self.pointerAction = pointerAction
+        self.capturesFocusedWindow = capturesFocusedWindow
     }
 }
 
@@ -62,6 +92,26 @@ public enum BuiltinShellAction: Sendable {
     case launcher
     case wallpaperGallery
     case powerMenu
+}
+
+/// Registered mouse drag binding (from `bindm`, e.g. `bindm = ALT, mouse:272, movewindow`).
+public struct MouseBinding: Sendable, Equatable {
+    public let id: UUID
+    public let flags: CGEventFlags
+    public let buttonNumber: Int
+    public let dispatcher: String
+
+    public init(
+        id: UUID = UUID(),
+        flags: CGEventFlags,
+        buttonNumber: Int,
+        dispatcher: String
+    ) {
+        self.id = id
+        self.flags = flags
+        self.buttonNumber = buttonNumber
+        self.dispatcher = dispatcher
+    }
 }
 
 /// Core global keybinding manager for HyprMac.
@@ -78,14 +128,20 @@ public final class KeybindManager: @unchecked Sendable {
     ]
 
     private var bindings: [KeyBinding] = []
+    private var mouseBindings: [MouseBinding] = []
     public var stateStore: WindowStateStore = .shared
 
     private let lock = NSLock()
     private var _isMenuBarSuppressed: Bool = false
+    private var _isModifierDragging: Bool = false
+    private var _lastDragDispatchTime: TimeInterval = 0
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     public private(set) var isRunning: Bool = false
     private var hasLoggedTapFailure: Bool = false
+    private let pointerLocationProvider: @Sendable () -> CGPoint
+    private let focusedWindowProvider: @Sendable () -> FocusedWindowInfo?
+    private let pointerTopologyProvider: @Sendable (CGPoint) -> PointerTopologyCapture
 
     /// When true, top-edge mouse motion is clamped to y >= 12.0 to shield WindowServer's menu bar reveal.
     public var isMenuBarSuppressed: Bool {
@@ -109,8 +165,12 @@ public final class KeybindManager: @unchecked Sendable {
 
     /// Notification/callback hook for workspace transitions.
     public var onWorkspaceChange: (@Sendable (Int) -> Void)?
+    /// Monitor-scoped workspace transition callback.
+    public var onWorkspaceIDChange: (@Sendable (WorkspaceID) -> Void)?
     /// Notification/callback hook for moving window to workspace.
     public var onMoveToWorkspace: (@Sendable (CGWindowID, Int) -> Void)?
+    /// Monitor-scoped window move callback.
+    public var onMoveToWorkspaceID: (@Sendable (CGWindowID, WorkspaceID) -> Void)?
     /// Notification/callback hook for floating state changes.
     public var onToggleFloating: (@Sendable (CGWindowID, Bool) -> Void)?
     /// Notification/callback hook for fullscreen state changes.
@@ -139,11 +199,31 @@ public final class KeybindManager: @unchecked Sendable {
     public var onFocusMonitor: (@Sendable (String) -> Void)?
     /// Notification/callback hook for internal desktop shell actions (launcher, wallpaper gallery, power menu).
     public var onBuiltinShellAction: (@MainActor @Sendable (BuiltinShellAction) -> Void)?
+    /// Notification/callback hook for revealing the fullscreen auto-hide bar on the display under the pointer.
+    public var onFullscreenBarReveal: (@MainActor @Sendable (CGDirectDisplayID?) -> Void)?
+    /// Notification/callback hooks for modifier+mouse drag (`bindm ... movewindow`).
+    public var onMouseDragBegan: (@MainActor @Sendable (CGPoint, CGPoint) -> Void)?
+    public var onMouseDragMoved: (@MainActor @Sendable (CGPoint, CGPoint) -> Void)?
+    /// Lock-free / non-blocking CoreGraphics pointer sample hook invoked directly on the event-tap thread.
+    public var onMouseDragPointerSample: (@Sendable (CGPoint) -> Void)?
+    public var onMouseDragEnded: (@MainActor @Sendable (CGPoint, CGPoint) -> Void)?
 
     /// Optional weak reference to active MasterEngine for master layout messages.
     public weak var masterEngine: MasterEngine?
 
-    public init() {}
+    public init(
+        pointerLocationProvider: @escaping @Sendable () -> CGPoint = { NSEvent.mouseLocation },
+        focusedWindowProvider: @escaping @Sendable () -> FocusedWindowInfo? = {
+            WindowDetector.shared.cachedFocusedWindow
+        },
+        pointerTopologyProvider: @escaping @Sendable (CGPoint) -> PointerTopologyCapture = {
+            PointerTopologyRegistry.shared.capture(at: $0)
+        }
+    ) {
+        self.pointerLocationProvider = pointerLocationProvider
+        self.focusedWindowProvider = focusedWindowProvider
+        self.pointerTopologyProvider = pointerTopologyProvider
+    }
 
     deinit {
         stop()
@@ -159,7 +239,9 @@ public final class KeybindManager: @unchecked Sendable {
         isExclusive: Bool = true,
         allowAutorepeat: Bool = false,
         description: String = "",
-        action: @escaping @Sendable () -> Void
+        action: @escaping @Sendable () -> Void,
+        pointerAction: (@Sendable (PointerBindingContext) -> Void)? = nil,
+        capturesFocusedWindow: Bool = true
     ) -> UUID {
         let binding = KeyBinding(
             flags: flags,
@@ -167,7 +249,9 @@ public final class KeybindManager: @unchecked Sendable {
             isExclusive: isExclusive,
             allowAutorepeat: allowAutorepeat,
             description: description,
-            action: action
+            action: action,
+            pointerAction: pointerAction,
+            capturesFocusedWindow: capturesFocusedWindow
         )
         lock.lock()
         bindings.append(binding)
@@ -183,7 +267,9 @@ public final class KeybindManager: @unchecked Sendable {
         isExclusive: Bool = true,
         allowAutorepeat: Bool = false,
         description: String = "",
-        action: @escaping @Sendable () -> Void
+        action: @escaping @Sendable () -> Void,
+        pointerAction: (@Sendable (PointerBindingContext) -> Void)? = nil,
+        capturesFocusedWindow: Bool = true
     ) -> UUID? {
         let flags = KeyCodeMapping.parseModifiers(mod)
         guard let keyCode = KeyCodeMapping.keyCode(for: key) else {
@@ -197,94 +283,203 @@ public final class KeybindManager: @unchecked Sendable {
             isExclusive: isExclusive,
             allowAutorepeat: allowAutorepeat,
             description: desc,
-            action: action
+            action: action,
+            pointerAction: pointerAction,
+            capturesFocusedWindow: capturesFocusedWindow
         )
     }
 
     /// Registers a keybinding from a parsed HyprBinding directive.
     @discardableResult
     public func register(binding: HyprBinding) -> UUID? {
-        let action: @Sendable () -> Void = { [weak self] in
-            guard let self = self else { return }
-            let d = binding.dispatcher.lowercased()
-            switch d {
-            case "exec":
-                self.exec(command: binding.args)
-            case "killactive", "close_window":
-                let isQ = binding.key.uppercased() == "Q"
-                self.killactive(requestedKey: isQ ? "q" : "w")
-            case "minimize", "minimizeactive":
-                self.minimizeactive()
-            case "workspace":
-                let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if arg == "previous" {
-                    self.switchToLastWorkspace()
-                } else if let num = Int(arg) {
-                    self.workspace(number: num)
-                }
-            case "switch_to_last_workspace":
-                self.switchToLastWorkspace()
-            case "movefocus":
-                self.movefocus(direction: binding.args)
-            case "swapwindow", "move_node":
-                self.swapwindow(direction: binding.args)
-            case "togglefloating", "toggle_window_floating":
-                self.togglefloating()
-            case "fullscreen", "toggle_fullscreen", "toggle_fullscreen_within_gaps":
-                self.fullscreen()
-            case "togglespecialworkspace", "toggle_special_workspace":
-                let name = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.togglespecialworkspace(name: name.isEmpty ? "scratchpad" : name)
-            case "layoutmsg":
-                self.layoutmsg(binding.args)
-            case "focusmonitor":
-                self.focusmonitor(binding.args)
-            case "movewindow":
-                let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
-                if arg.lowercased().hasPrefix("mon:") {
-                    let spec = String(arg.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-                    self.movewindowToMonitor(spec)
-                } else {
-                    self.swapwindow(direction: arg)
-                }
-            case "movetoworkspacesilent":
-                let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
-                if arg.lowercased() == "special" || arg.lowercased().hasPrefix("special:") {
-                    self.movetospecialworkspace(name: arg, silent: true)
-                } else if let num = Int(arg) {
-                    self.movetoworkspace(number: num, follow: false)
-                }
-            case "movetoworkspace", "move_window_to_workspace":
-                let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
-                if arg.lowercased() == "special" || arg.lowercased().hasPrefix("special:") {
-                    self.movetospecialworkspace(name: arg, silent: false)
-                } else if let num = Int(arg) {
-                    self.movetoworkspace(number: num)
-                }
-            case "togglesplit", "toggle_orientation":
-                self.togglesplit()
-            case "resize_window_grow":
-                self.resizeWindow(delta: 0.05)
-            case "resize_window_shrink":
-                self.resizeWindow(delta: -0.05)
-            case "reload_config", "reload":
-                self.reloadConfig()
-            case "exit", "save_and_exit":
-                self.exitDispatcher()
-            default:
-                break
-            }
+        let lowerKey = binding.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if binding.flags.lowercased().contains("m") || lowerKey.hasPrefix("mouse:") {
+            return registerMouseBinding(binding)
         }
+        let action: @Sendable () -> Void = { [weak self] in
+            self?.dispatch(binding: binding, pointerContext: nil)
+        }
+        let pointerAction: (@Sendable (PointerBindingContext) -> Void)? = {
+            guard Self.usesPointerContext(binding.dispatcher) else { return nil }
+            return { [weak self] context in
+                self?.dispatch(binding: binding, pointerContext: context)
+            }
+        }()
         let allowsRepeat = (binding.dispatcher.lowercased() == "resize_window_grow" ||
                             binding.dispatcher.lowercased() == "resize_window_shrink")
+        let capturesFocusedWindow = Self.requiresFocusedWindow(binding.dispatcher)
         return register(
             mod: binding.mod,
             key: binding.key,
             isExclusive: true,
             allowAutorepeat: allowsRepeat,
             description: binding.description,
-            action: action
+            action: action,
+            pointerAction: pointerAction,
+            capturesFocusedWindow: capturesFocusedWindow
         )
+    }
+
+    /// Registers a mouse binding from a `bindm` directive (e.g. `bindm = ALT, mouse:272, movewindow`).
+    @discardableResult
+    public func registerMouseBinding(_ binding: HyprBinding) -> UUID? {
+        let lowerKey = binding.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let buttonNumber: Int
+        if lowerKey == "mouse:272" || lowerKey == "mouse_left" {
+            buttonNumber = 272
+        } else if lowerKey == "mouse:273" || lowerKey == "mouse_right" {
+            buttonNumber = 273
+        } else {
+            return nil
+        }
+        let flags = KeyCodeMapping.parseModifiers(binding.mod).intersection(Self.standardModifierMask)
+        guard !flags.isEmpty else { return nil }
+        let dispatcher = binding.dispatcher.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        lock.lock()
+        if let existing = mouseBindings.first(where: {
+            $0.flags == flags &&
+            $0.buttonNumber == buttonNumber &&
+            $0.dispatcher == dispatcher
+        }) {
+            lock.unlock()
+            return existing.id
+        }
+        lock.unlock()
+        let mouseBinding = MouseBinding(
+            flags: flags,
+            buttonNumber: buttonNumber,
+            dispatcher: dispatcher
+        )
+        lock.lock()
+        let wasEmpty = mouseBindings.isEmpty
+        mouseBindings.append(mouseBinding)
+        let running = isRunning
+        lock.unlock()
+        if wasEmpty && running {
+            restartTap()
+        }
+        return mouseBinding.id
+    }
+
+    internal func dispatch(
+        binding: HyprBinding,
+        pointerContext: PointerBindingContext?
+    ) {
+        if let topology = pointerContext?.topology {
+            let registry = PointerTopologyRegistry.shared
+            guard registry.currentVersion() == topology.topologyVersion,
+                  topology.displayID.map(registry.isRegistered) ?? true else {
+                return
+            }
+        }
+        if Self.requiresFocusedWindow(binding.dispatcher),
+           pointerContext?.failedFocusCapture == true {
+            return
+        }
+
+        let pointerLocation = pointerContext?.appKitLocation ?? pointerLocationProvider()
+        let d = binding.dispatcher.lowercased()
+        switch d {
+        case "exec":
+            exec(command: binding.args)
+        case "killactive", "close_window":
+            let isQ = binding.key.uppercased() == "Q"
+            killactive(requestedKey: isQ ? "q" : "w")
+        case "minimize", "minimizeactive":
+            minimizeactive()
+        case "workspace":
+            let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if arg == "previous" {
+                switchToLastWorkspace(pointerLocation: pointerLocation)
+            } else if let num = Int(arg) {
+                workspace(number: num, pointerLocation: pointerLocation)
+            }
+        case "switch_to_last_workspace":
+            switchToLastWorkspace(pointerLocation: pointerLocation)
+        case "movefocus":
+            movefocus(direction: binding.args)
+        case "swapwindow", "move_node":
+            swapwindow(direction: binding.args)
+        case "togglefloating", "toggle_window_floating":
+            togglefloating()
+        case "fullscreen", "toggle_fullscreen", "toggle_fullscreen_within_gaps":
+            fullscreen()
+        case "togglespecialworkspace", "toggle_special_workspace":
+            let name = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
+            togglespecialworkspace(name: name.isEmpty ? "scratchpad" : name)
+        case "layoutmsg":
+            layoutmsg(binding.args)
+        case "focusmonitor":
+            focusmonitor(binding.args, pointerLocation: pointerLocation)
+        case "movewindow":
+            let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
+            if arg.lowercased().hasPrefix("mon:") {
+                let spec = String(arg.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                movewindowToMonitor(
+                    spec,
+                    focusedWindow: pointerContext?.focusedWindow,
+                    pointerLocation: pointerLocation
+                )
+            } else {
+                swapwindow(direction: arg)
+            }
+        case "movetoworkspacesilent":
+            let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
+            if arg.lowercased() == "special" || arg.lowercased().hasPrefix("special:") {
+                movetospecialworkspace(name: arg, silent: true)
+            } else if let num = Int(arg) {
+                movetoworkspace(
+                    number: num,
+                    follow: false,
+                    pointerLocation: pointerLocation,
+                    focusedWindow: pointerContext?.focusedWindow
+                )
+            }
+        case "movetoworkspace", "move_window_to_workspace":
+            let arg = binding.args.trimmingCharacters(in: .whitespacesAndNewlines)
+            if arg.lowercased() == "special" || arg.lowercased().hasPrefix("special:") {
+                movetospecialworkspace(name: arg, silent: false)
+            } else if let num = Int(arg) {
+                movetoworkspace(
+                    number: num,
+                    pointerLocation: pointerLocation,
+                    focusedWindow: pointerContext?.focusedWindow
+                )
+            }
+        case "togglesplit", "toggle_orientation":
+            togglesplit()
+        case "resize_window_grow":
+            resizeWindow(delta: 0.05)
+        case "resize_window_shrink":
+            resizeWindow(delta: -0.05)
+        case "reload_config", "reload":
+            reloadConfig()
+        case "exit", "save_and_exit":
+            exitDispatcher()
+        default:
+            break
+        }
+    }
+
+    private static func usesPointerContext(_ dispatcher: String) -> Bool {
+        switch dispatcher.lowercased() {
+        case "workspace", "switch_to_last_workspace", "focusmonitor",
+             "movewindow", "movetoworkspace", "movetoworkspacesilent",
+             "move_window_to_workspace":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func requiresFocusedWindow(_ dispatcher: String) -> Bool {
+        switch dispatcher.lowercased() {
+        case "movewindow", "movetoworkspace", "movetoworkspacesilent",
+             "move_window_to_workspace":
+            return true
+        default:
+            return false
+        }
     }
 
     /// Registers multiple keybindings from a list of HyprBindings.
@@ -305,6 +500,8 @@ public final class KeybindManager: @unchecked Sendable {
     public func clearBindings() {
         lock.lock()
         bindings.removeAll()
+        mouseBindings.removeAll()
+        _isModifierDragging = false
         lock.unlock()
     }
 
@@ -313,6 +510,13 @@ public final class KeybindManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return bindings.count
+    }
+
+    /// Returns the number of currently registered mouse drag bindings.
+    public var mouseBindingsCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return mouseBindings.count
     }
 
     public func isFloating(windowID: CGWindowID) -> Bool {
@@ -357,6 +561,11 @@ public final class KeybindManager: @unchecked Sendable {
         var eventsOfInterest = CGEventMask(1 << CGEventType.keyDown.rawValue)
         if _isMenuBarSuppressed && !HyprServerBridge.shared.isAuthenticated {
             eventsOfInterest |= CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+        }
+        if !mouseBindings.isEmpty {
+            eventsOfInterest |= CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
+            eventsOfInterest |= CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
+            eventsOfInterest |= CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
         }
 
         // Try kCGSessionEventTap first, then kCGHIDEventTap
@@ -429,6 +638,25 @@ public final class KeybindManager: @unchecked Sendable {
 
     // MARK: - Event Dispatching & Handling
 
+    /// Computes the display-local menu-bar suppression clamp and fullscreen
+    /// hover reveal decision for a CoreGraphics pointer location.
+    public static func evaluateMenuBarTopEdge(
+        cgLocation: CGPoint,
+        displays: [DisplayOutput]
+    ) -> (displayID: CGDirectDisplayID?, shouldRevealBar: Bool, clampedLocation: CGPoint?) {
+        let display = DisplayOutput.display(hitTestingCGPoint: cgLocation, displays: displays)
+        let minY = display?.frame.minY ?? 0.0
+        let localY = cgLocation.y - minY
+        guard localY >= 0.0 else {
+            return (display?.displayID, false, nil)
+        }
+        let shouldReveal = localY <= 4.0
+        let clamped: CGPoint? = localY < 12.0
+            ? CGPoint(x: cgLocation.x, y: minY + 12.0)
+            : nil
+        return (display?.displayID, shouldReveal, clamped)
+    }
+
     @discardableResult
     internal func handleEvent(proxy: CGEventTapProxy?, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -438,21 +666,103 @@ public final class KeybindManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
-        if type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged {
-            if isMenuBarSuppressed {
-                let loc = event.location
-                if loc.y <= 4.0 {
-                    DispatchQueue.main.async {
-                        if let bar = HyprBarWindow.shared, bar.isFullscreenAutoHide, !bar.isRevealedInFullscreen {
-                            bar.revealInFullscreen(animated: true)
+        if type == .leftMouseDown {
+            let relevantFlags = event.flags.intersection(Self.standardModifierMask)
+            var matchedMoveDrag = false
+            lock.lock()
+            for mb in mouseBindings where mb.buttonNumber == 272 && mb.dispatcher == "movewindow" {
+                if mb.flags == relevantFlags {
+                    matchedMoveDrag = true
+                    _isModifierDragging = true
+                    _lastDragDispatchTime = ProcessInfo.processInfo.systemUptime
+                    break
+                }
+            }
+            lock.unlock()
+
+            if matchedMoveDrag {
+                let cgLoc = event.location
+                let appKitLoc = pointerLocationProvider()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.onMouseDragBegan?(cgLoc, appKitLoc)
+                    }
+                }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .leftMouseDragged {
+            lock.lock()
+            let dragging = _isModifierDragging
+            let now = ProcessInfo.processInfo.systemUptime
+            let shouldDispatch = dragging && (now - _lastDragDispatchTime >= 0.008)
+            if shouldDispatch {
+                _lastDragDispatchTime = now
+            }
+            lock.unlock()
+
+            if dragging {
+                let cgLoc = event.location
+                onMouseDragPointerSample?(cgLoc)
+                if shouldDispatch, onMouseDragMoved != nil {
+                    let appKitLoc = pointerLocationProvider()
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.onMouseDragMoved?(cgLoc, appKitLoc)
                         }
                     }
                 }
-                if loc.y < 12.0 {
+                return nil
+            }
+        }
+
+        if type == .leftMouseUp {
+            lock.lock()
+            let wasDragging = _isModifierDragging
+            _isModifierDragging = false
+            lock.unlock()
+
+            if wasDragging {
+                let cgLoc = event.location
+                let appKitLoc = pointerLocationProvider()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.onMouseDragEnded?(cgLoc, appKitLoc)
+                    }
+                }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged {
+            if isMenuBarSuppressed {
+                let loc = event.location
+                let topEdge = Self.evaluateMenuBarTopEdge(
+                    cgLocation: loc,
+                    displays: PointerTopologyRegistry.shared.allOutputs()
+                )
+                if topEdge.shouldRevealBar {
+                    let targetDisplayID = topEdge.displayID
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            if let onReveal = self?.onFullscreenBarReveal {
+                                onReveal(targetDisplayID)
+                            } else if let bar = HyprBarWindow.shared,
+                                      bar.isFullscreenAutoHide,
+                                      !bar.isRevealedInFullscreen {
+                                bar.revealInFullscreen(animated: true)
+                            }
+                        }
+                    }
+                }
+                if let clamped = topEdge.clampedLocation {
                     _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
                     // Shield WindowServer's raw top-edge hover trigger by clamping y to 12.0,
                     // while still permitting interaction with HyprBar (Y: 5..37)
-                    event.location = CGPoint(x: loc.x, y: 12.0)
+                    event.location = clamped
                 }
             }
             return Unmanaged.passUnretained(event)
@@ -485,9 +795,30 @@ public final class KeybindManager: @unchecked Sendable {
                 return Unmanaged.passUnretained(event)
             }
 
+            // Capture the AppKit pointer and a thread-safe topology snapshot at
+            // keypress. The MainActor handler validates its version before use.
+            let pointerContext: PointerBindingContext?
+            if binding.pointerAction != nil {
+                let pointerLocation = pointerLocationProvider()
+                pointerContext = PointerBindingContext(
+                    appKitLocation: pointerLocation,
+                    focusedWindow: binding.capturesFocusedWindow ? focusedWindowProvider() : nil,
+                    focusCaptureRequested: binding.capturesFocusedWindow,
+                    topology: pointerTopologyProvider(pointerLocation)
+                )
+            } else {
+                pointerContext = nil
+            }
+
             // Dispatch action asynchronously to avoid delaying the event tap callback
-            DispatchQueue.main.async {
-                binding.action()
+            if let pointerAction = binding.pointerAction, let pointerContext {
+                DispatchQueue.main.async {
+                    pointerAction(pointerContext)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    binding.action()
+                }
             }
             if binding.isExclusive {
                 return nil // Swallow event
@@ -669,8 +1000,10 @@ public final class KeybindManager: @unchecked Sendable {
         let wid = info.windowID
 
         runOnMainActor { [weak self] in
-            let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
             let bounds = WindowDetector.shared.getWindowBounds(windowID: wid) ?? info.bounds
+            let displayID = WorkspaceManager.shared.displayID(forWindowFrame: bounds)
+                ?? WorkspaceManager.shared.focusedMonitorID
+            let screen = WorkspaceManager.shared.fullscreenBounds(for: displayID)
 
             let performDirectMin = {
                 var minimized = WindowDetector.shared.setWindowMinimized(windowID: wid, minimized: true, pid: info.processID)
@@ -730,7 +1063,9 @@ public final class KeybindManager: @unchecked Sendable {
     /// Restores a minimized window with unminimize animation.
     public func unminimizeWindow(windowID: CGWindowID, targetFrame: CGRect) {
         runOnMainActor {
-            let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1920, height: 1080)
+            let displayID = WorkspaceManager.shared.displayID(forWindowFrame: targetFrame)
+                ?? WorkspaceManager.shared.focusedMonitorID
+            let screen = WorkspaceManager.shared.fullscreenBounds(for: displayID)
             AnimationEngine.shared.animateUnminimize(
                 windowID: windowID,
                 targetFrame: targetFrame,
@@ -754,40 +1089,33 @@ public final class KeybindManager: @unchecked Sendable {
     }
 
     /// Emits a workspace change event and executes the virtual workspace switch.
-    public func workspace(number: Int) {
+    public func workspace(number: Int, pointerLocation: CGPoint? = nil) {
         guard number >= 1 && number <= 9 else { return }
+        let pointerPoint = pointerLocation ?? pointerLocationProvider()
 
         // Perform virtual workspace transition via WorkspaceManager (SSOT)
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                WorkspaceManager.shared.switchToWorkspace(number)
-            }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    WorkspaceManager.shared.switchToWorkspace(number)
-                }
+        runOnMainActor {
+            if let target = WorkspaceManager.shared.switchToWorkspaceUsingPointer(
+                number: number,
+                at: pointerPoint
+            ) {
+                let workspaceID = WorkspaceID(displayID: target, number: number)
+                self.onWorkspaceChange?(number)
+                self.onWorkspaceIDChange?(workspaceID)
             }
         }
     }
 
     /// Switches to the previously active workspace (1..9).
-    public func switchToLastWorkspace() {
+    public func switchToLastWorkspace(pointerLocation: CGPoint? = nil) {
+        let pointerPoint = pointerLocation ?? pointerLocationProvider()
         onSwitchToLastWorkspace?()
         NotificationCenter.default.post(
             name: Notification.Name("HyprMacSwitchToLastWorkspace"),
             object: self
         )
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                WorkspaceManager.shared.switchToLastWorkspace()
-            }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    WorkspaceManager.shared.switchToLastWorkspace()
-                }
-            }
+        runOnMainActor {
+            WorkspaceManager.shared.switchToLastWorkspaceUsingPointer(at: pointerPoint)
         }
     }
 
@@ -799,8 +1127,12 @@ public final class KeybindManager: @unchecked Sendable {
         }
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                guard let dwindle = WorkspaceManager.shared.dwindleEngine else { return }
-                let bounds = WorkspaceManager.shared.boundsProvider?() ?? WorkspaceManager.shared.defaultTilingBounds()
+                let displayID = WorkspaceManager.shared.focusedMonitorID
+                guard WorkspaceManager.shared.layoutTarget(for: displayID) == .dwindle,
+                      let dwindle = WorkspaceManager.shared.resolvedDwindleEngine(on: displayID) else {
+                    return
+                }
+                let bounds = WorkspaceManager.shared.tilingBounds(for: displayID)
                 let frames = dwindle.toggleSplit(in: bounds)
                 dwindle.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
             }
@@ -815,8 +1147,12 @@ public final class KeybindManager: @unchecked Sendable {
         }
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
-                guard let dwindle = WorkspaceManager.shared.dwindleEngine else { return }
-                let bounds = WorkspaceManager.shared.boundsProvider?() ?? WorkspaceManager.shared.defaultTilingBounds()
+                let displayID = WorkspaceManager.shared.focusedMonitorID
+                guard WorkspaceManager.shared.layoutTarget(for: displayID) == .dwindle,
+                      let dwindle = WorkspaceManager.shared.resolvedDwindleEngine(on: displayID) else {
+                    return
+                }
+                let bounds = WorkspaceManager.shared.tilingBounds(for: displayID)
                 let frames = dwindle.adjustSplitRatio(delta: delta, in: bounds)
                 dwindle.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
             }
@@ -1063,6 +1399,13 @@ public final class KeybindManager: @unchecked Sendable {
     public func swapWindows(windowA: FocusedWindowInfo, windowB: FocusedWindowInfo) {
         let frameA = windowA.bounds
         let frameB = windowB.bounds
+        guard WorkspaceManager.framesShareDisplay(
+            frameA,
+            frameB,
+            displays: HiddenWindowPlacement.allCGScreens()
+        ) else {
+            return
+        }
 
         // Client window movement is owned exclusively by Accessibility (eliminates Double-Move Conflict)
         _ = WindowDetector.shared.setWindowFrame(windowID: windowA.windowID, frame: frameB)
@@ -1124,18 +1467,33 @@ public final class KeybindManager: @unchecked Sendable {
         )
     }
 
-    /// Moves the focused window to the target workspace (1..9).
-    public func movetoworkspace(number: Int, follow: Bool = true) {
+    /// Moves the focused window to the target workspace (1..9), anchored to
+    /// the display under the pointer when the workspace is not already owned.
+    public func movetoworkspace(
+        number: Int,
+        follow: Bool = true,
+        pointerLocation: CGPoint? = nil,
+        focusedWindow: FocusedWindowInfo? = nil
+    ) {
         guard number >= 1 && number <= 9 else { return }
-        guard let focused = WindowDetector.shared.getFocusedWindow() else { return }
+        guard let focused = focusedWindow ?? WindowDetector.shared.fastFocusedWindow() else { return }
         let wid = focused.windowID
-        movetoworkspace(windowID: wid, number: number, follow: follow)
+        let restoreSourceFocus = !follow
+        movetoworkspace(
+            windowID: wid,
+            number: number,
+            follow: follow,
+            pointerLocation: pointerLocation,
+            restoreSourceFocus: restoreSourceFocus
+        )
     }
 
     /// Toggles the special workspace / scratchpad.
     public func togglespecialworkspace(name: String = "scratchpad") {
         runOnMainActor {
-            let bounds = WorkspaceManager.shared.boundsProvider?() ?? WorkspaceManager.shared.defaultTilingBounds()
+            let bounds = WorkspaceManager.shared.tilingBounds(
+                for: WorkspaceManager.shared.focusedMonitorID
+            )
             WorkspaceManager.shared.toggleSpecialWorkspace(name: name, screenBounds: bounds)
         }
     }
@@ -1152,36 +1510,41 @@ public final class KeybindManager: @unchecked Sendable {
         guard windowID > 0 else { return }
         runOnMainActor {
             self.setFloating(windowID: windowID, floating: true)
-            let bounds = WorkspaceManager.shared.boundsProvider?() ?? WorkspaceManager.shared.defaultTilingBounds()
+            let displayID = WorkspaceManager.shared.displayID(forWindow: windowID)
+                ?? WorkspaceManager.shared.focusedMonitorID
+            let bounds = WorkspaceManager.shared.tilingBounds(for: displayID)
             WorkspaceManager.shared.moveWindowToSpecialWorkspace(windowID, name: name, silent: silent, screenBounds: bounds)
-
-            if let dwindle = WorkspaceManager.shared.dwindleEngine {
-                let frames = dwindle.removeWindow(windowID: windowID, in: bounds)
-                dwindle.applyToSystem(windowFrames: frames, bridge: SkyLightBridge.shared)
-            }
+            WorkspaceManager.shared.removeWindowFromLayoutEngine(windowID, on: displayID)
+            WorkspaceManager.shared.applyCurrentFrames(on: displayID)
         }
     }
 
     /// Moves a specific window to the target workspace (1..9), optionally following focus.
-    public func movetoworkspace(windowID: CGWindowID, number: Int, follow: Bool = true) {
+    public func movetoworkspace(
+        windowID: CGWindowID,
+        number: Int,
+        follow: Bool = true,
+        pointerLocation: CGPoint? = nil,
+        restoreSourceFocus: Bool = false
+    ) {
         guard windowID > 0, number >= 1 && number <= 9 else { return }
+        let pointerPoint = pointerLocation ?? pointerLocationProvider()
 
-        onMoveToWorkspace?(windowID, number)
-        NotificationCenter.default.post(
-            name: Notification.Name("HyprMacMoveToWorkspace"),
-            object: self,
-            userInfo: ["windowID": windowID, "workspace": number]
-        )
-
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                WorkspaceManager.shared.moveWindowToWorkspace(windowID: windowID, targetWorkspace: number, follow: follow)
-            }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    WorkspaceManager.shared.moveWindowToWorkspace(windowID: windowID, targetWorkspace: number, follow: follow)
-                }
+        runOnMainActor {
+            let targetDisplayID = WorkspaceManager.shared.moveWindowToWorkspaceUsingPointer(
+                windowID: windowID,
+                targetWorkspace: number,
+                follow: follow,
+                at: pointerPoint,
+                restoreSourceFocus: restoreSourceFocus
+            )
+            if let targetDisplayID {
+                let workspaceID = WorkspaceID(
+                    displayID: targetDisplayID,
+                    number: number
+                )
+                self.onMoveToWorkspace?(windowID, number)
+                self.onMoveToWorkspaceID?(windowID, workspaceID)
             }
         }
     }
@@ -1193,9 +1556,16 @@ public final class KeybindManager: @unchecked Sendable {
             return
         }
         runOnMainActor {
-            let bounds = WorkspaceManager.shared.boundsProvider?() ?? WorkspaceManager.shared.defaultTilingBounds()
             let focusedWid = WindowDetector.shared.fastFocusedWindow()?.windowID
-            if let master = self.masterEngine {
+            WorkspaceManager.shared.refreshFocusedMonitor(
+                fromWindowFrame: focusedWid.flatMap {
+                    WindowDetector.shared.getWindowBounds(windowID: $0)
+                }
+            )
+            let displayID = WorkspaceManager.shared.focusedMonitorID
+            let bounds = WorkspaceManager.shared.tilingBounds(for: displayID)
+            if WorkspaceManager.shared.layoutTarget(for: displayID) == .master,
+               let master = WorkspaceManager.shared.resolvedMasterEngine(on: displayID) {
                 let result = master.handleLayoutMsg(args, activeWindowID: focusedWid, in: bounds)
                 master.applyToSystem(windowFrames: result.frames, bridge: SkyLightBridge.shared)
                 if let target = result.focusTarget {
@@ -1206,43 +1576,80 @@ public final class KeybindManager: @unchecked Sendable {
     }
 
     /// Focuses the specified monitor using an index ("0", "1"), relative ("+1", "-1"), or direction ("l", "r", "u", "d").
-    public func focusmonitor(_ spec: String) {
+    public func focusmonitor(_ spec: String, pointerLocation: CGPoint? = nil) {
+        let normalized = spec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let pointerPoint = pointerLocation ?? pointerLocationProvider()
+        if normalized == "mouse" {
+            runOnMainActor {
+                guard let target = WorkspaceManager.shared.focusMonitorUsingPointer(
+                    at: pointerPoint
+                ) else {
+                    return
+                }
+                let targetWS = WorkspaceManager.shared.activeWorkspace(for: target)
+                WorkspaceManager.shared.onWorkspaceChange?(targetWS)
+                WorkspaceManager.shared.onWorkspaceIDChange?(
+                    WorkspaceID(displayID: target, number: targetWS)
+                )
+            }
+            return
+        }
+
         if let onFocusMonitor = onFocusMonitor {
             onFocusMonitor(spec)
             return
         }
         runOnMainActor {
-            let screens = HiddenWindowPlacement.allCGScreens()
-            let displays: [(id: CGDirectDisplayID, frame: CGRect)] = NSScreen.screens.enumerated().map { (idx, scr) in
-                let dID = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? CGDirectDisplayID(idx)
-                let frame = screens.indices.contains(idx) ? screens[idx] : scr.frame
-                return (id: dID, frame: frame)
-            }
+            let outputs = DisplayOutput.currentDisplays()
+            let displays = outputs.map { (id: $0.displayID, frame: $0.frame) }
             let curID = WorkspaceManager.shared.focusedMonitorID
             if let target = WorkspaceManager.resolveTargetMonitor(from: curID, spec: spec, displays: displays) {
-                WorkspaceManager.shared.focusedMonitorID = target
                 let targetWS = WorkspaceManager.shared.activeWorkspace(for: target)
-                WorkspaceManager.shared.switchToWorkspace(targetWS)
+                WorkspaceManager.shared.setFocusedMonitor(target)
+                WorkspaceManager.shared.onWorkspaceChange?(targetWS)
+                WorkspaceManager.shared.onWorkspaceIDChange?(
+                    WorkspaceID(displayID: target, number: targetWS)
+                )
+                WorkspaceManager.shared.focusBestWindow(on: target)
             }
         }
     }
 
     /// Moves the active focused window to the target monitor and follows focus.
-    public func movewindowToMonitor(_ spec: String) {
-        guard let focused = WindowDetector.shared.getFocusedWindow() else { return }
+    public func movewindowToMonitor(
+        _ spec: String,
+        focusedWindow: FocusedWindowInfo? = nil,
+        pointerLocation: CGPoint? = nil
+    ) {
+        let pointerPoint = pointerLocation ?? pointerLocationProvider()
+        guard let focused = focusedWindow ?? WindowDetector.shared.fastFocusedWindow() else { return }
         let wid = focused.windowID
-        runOnMainActor {
-            let screens = HiddenWindowPlacement.allCGScreens()
-            let displays: [(id: CGDirectDisplayID, frame: CGRect)] = NSScreen.screens.enumerated().map { (idx, scr) in
-                let dID = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? CGDirectDisplayID(idx)
-                let frame = screens.indices.contains(idx) ? screens[idx] : scr.frame
-                return (id: dID, frame: frame)
+        let normalized = spec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if normalized == "mouse" {
+            runOnMainActor {
+                WorkspaceManager.shared.moveWindowToPointerMonitor(
+                    windowID: wid,
+                    follow: true,
+                    at: pointerPoint
+                )
             }
-            let curID = WorkspaceManager.shared.focusedMonitorID
+            return
+        }
+
+        runOnMainActor {
+            let outputs = DisplayOutput.currentDisplays()
+            let displays = outputs.map { (id: $0.displayID, frame: $0.frame) }
+            let curID = WorkspaceManager.shared.displayID(forWindowFrame: focused.bounds)
+                ?? WorkspaceManager.shared.focusedMonitorID
             if let target = WorkspaceManager.resolveTargetMonitor(from: curID, spec: spec, displays: displays) {
                 let targetWS = WorkspaceManager.shared.activeWorkspace(for: target)
-                WorkspaceManager.shared.moveWindowToWorkspace(windowID: wid, targetWorkspace: targetWS, follow: true)
-                WorkspaceManager.shared.focusedMonitorID = target
+                WorkspaceManager.shared.moveWindowToWorkspace(
+                    windowID: wid,
+                    targetWorkspace: targetWS,
+                    follow: true,
+                    on: target
+                )
             }
         }
     }

@@ -84,11 +84,25 @@ public final class NotificationCenterManager {
     }
 
     /// Toggles the notification center slide-in drawer.
+    public func toggleDrawer(screen: NSScreen?, anchorFrame: NSRect) {
+        NotificationCenterDrawer.shared.toggleDrawer(
+            screen: screen,
+            anchorBarFrame: anchorFrame
+        )
+    }
+
     public func toggleDrawer() {
         NotificationCenterDrawer.shared.toggleDrawer()
     }
 
     /// Opens the notification center slide-in drawer.
+    public func openDrawer(screen: NSScreen?, anchorFrame: NSRect) {
+        NotificationCenterDrawer.shared.openDrawer(
+            screen: screen,
+            anchorBarFrame: anchorFrame
+        )
+    }
+
     public func openDrawer() {
         NotificationCenterDrawer.shared.openDrawer()
     }

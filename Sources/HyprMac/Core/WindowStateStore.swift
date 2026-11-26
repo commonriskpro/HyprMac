@@ -1,5 +1,39 @@
 import Foundation
 import CoreGraphics
+
+/// Stable runtime identity for a numbered virtual workspace.
+///
+/// A workspace number is unique only within one display. Callers that need to
+/// address a workspace must carry both values.
+public struct WorkspaceID: Hashable, Codable, Sendable, Comparable, CustomStringConvertible {
+    public let displayID: CGDirectDisplayID
+    public let number: Int
+
+    public init(displayID: CGDirectDisplayID, number: Int) {
+        self.displayID = displayID
+        self.number = number
+    }
+
+    public var isValid: Bool {
+        number >= 1 && number <= 9
+    }
+
+    public func withDisplayID(_ displayID: CGDirectDisplayID) -> WorkspaceID {
+        WorkspaceID(displayID: displayID, number: number)
+    }
+
+    public var description: String {
+        "\(displayID):\(number)"
+    }
+
+    public static func < (lhs: WorkspaceID, rhs: WorkspaceID) -> Bool {
+        if lhs.displayID != rhs.displayID {
+            return lhs.displayID < rhs.displayID
+        }
+        return lhs.number < rhs.number
+    }
+}
+
 public final class WindowStateStore: @unchecked Sendable {
     public static let shared = WindowStateStore()
 
@@ -8,7 +42,7 @@ public final class WindowStateStore: @unchecked Sendable {
     private var _floatingWindowIDs: Set<CGWindowID> = []
     private var _fullscreenWindows: [CGWindowID: CGRect] = [:]
     private var _minimizedWindowIDs: Set<CGWindowID> = []
-    private var _windowWorkspaces: [CGWindowID: Int] = [:]
+    private var _windowWorkspaces: [CGWindowID: WorkspaceID] = [:]
     private var _storedFrames: [CGWindowID: CGRect] = [:]
     private var _strippedWindows: Set<CGWindowID> = []
     private var _pinnedWindowIDs: Set<CGWindowID> = []
@@ -80,20 +114,42 @@ public final class WindowStateStore: @unchecked Sendable {
 
     // MARK: - Workspace Assignment State
 
-    public func workspace(for windowID: CGWindowID) -> Int? {
+    public func workspaceID(for windowID: CGWindowID) -> WorkspaceID? {
         lock.lock()
         defer { lock.unlock() }
         return _windowWorkspaces[windowID]
     }
 
-    public func setWorkspace(_ ws: Int?, for windowID: CGWindowID) {
+    /// Compatibility accessor for legacy callers. The display is intentionally
+    /// omitted, so routing must use `workspaceID(for:)` instead.
+    public func workspace(for windowID: CGWindowID) -> Int? {
+        workspaceID(for: windowID)?.number
+    }
+
+    public func setWorkspaceID(_ workspace: WorkspaceID?, for windowID: CGWindowID) {
         lock.lock()
         defer { lock.unlock() }
-        if let ws = ws {
-            _windowWorkspaces[windowID] = ws
+        if let workspace = workspace {
+            _windowWorkspaces[windowID] = workspace
         } else {
             _windowWorkspaces.removeValue(forKey: windowID)
         }
+    }
+
+    public func setWorkspace(
+        _ workspace: Int?,
+        for windowID: CGWindowID,
+        on displayID: CGDirectDisplayID
+    ) {
+        guard let workspace = workspace else {
+            setWorkspaceID(nil, for: windowID)
+            return
+        }
+        guard workspace >= 1 && workspace <= 9 else { return }
+        setWorkspaceID(
+            WorkspaceID(displayID: displayID, number: workspace),
+            for: windowID
+        )
     }
 
     // MARK: - Stored Frames (Offscreen Parking)

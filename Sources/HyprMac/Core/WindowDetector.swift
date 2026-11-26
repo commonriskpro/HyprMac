@@ -314,9 +314,18 @@ public final class WindowDetector: @unchecked Sendable {
 
     /// Converts CoreGraphics display coordinates (top-left origin) to AppKit coordinates (bottom-left origin)
     public func convertToAppKitFrame(cgRect: CGRect) -> NSRect {
-        let primaryScreenHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? cgRect.height
-        let appkitY = primaryScreenHeight - (cgRect.origin.y + cgRect.height)
-        return NSRect(x: cgRect.origin.x, y: appkitY, width: cgRect.width, height: cgRect.height)
+        let referenceMaxY = CGDisplayBounds(CGMainDisplayID()).height
+        return convertToAppKitFrame(cgRect: cgRect, referenceMaxY: referenceMaxY)
+    }
+
+    /// Deterministic CG -> AppKit conversion for a given primary-display top edge.
+    public func convertToAppKitFrame(cgRect: CGRect, referenceMaxY: CGFloat) -> NSRect {
+        DisplayOutput.appKitRect(forCGFrame: cgRect, referenceMaxY: referenceMaxY)
+    }
+
+    /// Deterministic AppKit -> CG conversion for a given primary-display top edge.
+    public func convertToCGFrame(appKitRect: CGRect, referenceMaxY: CGFloat) -> CGRect {
+        DisplayOutput.cgRect(forAppKitFrame: appKitRect, referenceMaxY: referenceMaxY)
     }
 
     public func getWindowID(for element: AXUIElement) -> CGWindowID? {
@@ -633,17 +642,29 @@ public final class WindowDetector: @unchecked Sendable {
             }
         }
         if let wb = SkyLightBridge.shared.getWindowBounds(windowID: windowID) ?? getWindowBounds(windowID: windowID, pid: pid) {
-            for screen in NSScreen.screens {
-                let sf = screen.frame
-                if abs(wb.width - sf.width) <= 4.0 &&
-                   abs(wb.height - sf.height) <= 4.0 &&
-                   abs(wb.origin.x - sf.origin.x) <= 4.0 &&
-                   abs(wb.origin.y) <= 4.0 {
-                    return true
+            var count: UInt32 = 0
+            if CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 {
+                var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
+                if CGGetActiveDisplayList(count, &displays, &count) == .success {
+                    let bounds = displays.prefix(Int(count)).map(CGDisplayBounds)
+                    if isFullscreenFrame(wb, displayBounds: bounds) {
+                        return true
+                    }
                 }
             }
         }
         return false
+    }
+
+    /// Tests a window frame against CoreGraphics display bounds, including
+    /// vertically offset and negative-origin displays.
+    public func isFullscreenFrame(_ windowBounds: CGRect, displayBounds: [CGRect]) -> Bool {
+        displayBounds.contains { display in
+            abs(windowBounds.width - display.width) <= 4.0 &&
+            abs(windowBounds.height - display.height) <= 4.0 &&
+            abs(windowBounds.origin.x - display.origin.x) <= 4.0 &&
+            abs(windowBounds.origin.y - display.origin.y) <= 4.0
+        }
     }
 
     /// Queries the window's minimization state via Accessibility.

@@ -140,6 +140,8 @@ app: client
 	@mkdir -p /Applications/HyprMac.app/Contents/MacOS
 	@mkdir -p /Applications/HyprMac.app/Contents/Resources
 	@mkdir -p /Applications/HyprMac.app/Contents/Resources/scripts
+	@/usr/libexec/PlistBuddy -c "Add :NSLocationWhenInUseUsageDescription string HyprMac uses your location to list nearby Wi-Fi networks and show the current network name." /Applications/HyprMac.app/Contents/Info.plist 2>/dev/null || \
+		/usr/libexec/PlistBuddy -c "Set :NSLocationWhenInUseUsageDescription HyprMac uses your location to list nearby Wi-Fi networks and show the current network name." /Applications/HyprMac.app/Contents/Info.plist
 	rm -f /Applications/HyprMac.app/Contents/MacOS/HyprMac
 	rm -f /Applications/HyprMac.app/Contents/MacOS/libhyprclient.dylib
 	@cp .build/release/HyprMac /Applications/HyprMac.app/Contents/MacOS/HyprMac

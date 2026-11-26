@@ -375,7 +375,7 @@ final class RofiTests: XCTestCase {
             if case .window(let wid, _, let appName, let ws, _) = item {
                 XCTAssertGreaterThan(wid, 0)
                 XCTAssertFalse(appName.isEmpty)
-                XCTAssertTrue(ws >= 1 && ws <= 9)
+                XCTAssertTrue(ws.number >= 1 && ws.number <= 9)
                 XCTAssertFalse(item.title.isEmpty)
             } else {
                 XCTFail("WindowProvider results should be of case .window")

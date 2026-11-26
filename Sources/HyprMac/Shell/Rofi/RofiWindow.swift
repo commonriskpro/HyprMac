@@ -952,8 +952,11 @@ public final class RofiWindow: NSPanel, NSTextFieldDelegate {
         case .window(let wid, _, _, let ws, _):
             dismiss()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                if ws != WorkspaceManager.shared.activeWorkspace {
-                    WorkspaceManager.shared.switchToWorkspace(ws)
+                if ws != WorkspaceManager.shared.activeWorkspaceID(for: ws.displayID) {
+                    WorkspaceManager.shared.switchToWorkspace(
+                        number: ws.number,
+                        on: ws.displayID
+                    )
                 }
                 WorkspaceManager.shared.focusWindow(wid: wid)
             }

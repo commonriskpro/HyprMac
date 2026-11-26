@@ -35,10 +35,14 @@ public final class NotificationCenterDrawer: NSPanel {
     private let emptyLabel = NSTextField(labelWithString: "No Notifications")
 
     private var outsideClickMonitor: Any?
+    private weak var anchorScreen: NSScreen?
+    private var anchorDisplayID: CGDirectDisplayID?
+    private var anchorScreenFrame: NSRect = .zero
+    private var anchorBarFrame: NSRect?
     public private(set) var isOpen: Bool = false
 
     public init() {
-        let screen = NSScreen.main ?? NSScreen.screens.first
+        let screen = NSScreen.screens.first
         let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
         let barBottom = HyprBarWindow.shared?.frame.minY ?? (screenFrame.maxY - 40.0)
         let topY = barBottom - 10.0
@@ -499,11 +503,12 @@ public final class NotificationCenterDrawer: NSPanel {
         }
     }
 
-    /// Computes drawer open and closed geometry anchored below HyprBar and 10 pt from right screen edge.
-    public func calculateFrames() -> (openFrame: NSRect, closedFrame: NSRect) {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
-        let barBottom = HyprBarWindow.shared?.frame.minY ?? (screenFrame.maxY - 40.0)
+    /// Pure drawer geometry for the clicked bar's physical screen.
+    public static func frameGeometry(
+        screenFrame: NSRect,
+        anchorBarFrame: NSRect?
+    ) -> (openFrame: NSRect, closedFrame: NSRect) {
+        let barBottom = anchorBarFrame?.minY ?? (screenFrame.maxY - 40.0)
         let topY = barBottom - 10.0
         let drawerHeight = min(680.0, max(300.0, topY - (screenFrame.minY + 20.0)))
 
@@ -515,9 +520,48 @@ public final class NotificationCenterDrawer: NSPanel {
         return (openFrame, closedFrame)
     }
 
+    /// Computes drawer open and closed geometry anchored below HyprBar and 10 pt from right screen edge.
+    public func calculateFrames(
+        screen: NSScreen? = nil,
+        anchorBarFrame: NSRect? = nil
+    ) -> (openFrame: NSRect, closedFrame: NSRect) {
+        let targetScreen = screen ?? anchorScreen ?? NSScreen.screens.first
+        let screenFrame: NSRect
+        if let targetScreen {
+            screenFrame = targetScreen.frame
+        } else if anchorScreenFrame != .zero {
+            screenFrame = anchorScreenFrame
+        } else {
+            screenFrame = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        }
+        let barFrame = anchorBarFrame ?? self.anchorBarFrame
+        return Self.frameGeometry(screenFrame: screenFrame, anchorBarFrame: barFrame)
+    }
+
+    public func openDrawer(
+        screen: NSScreen?,
+        anchorBarFrame: NSRect,
+        animate: Bool = true
+    ) {
+        guard !isOpen else { return }
+        let targetScreen = screen ?? NSScreen.screens.first
+        guard let targetScreen else { return }
+        anchorScreen = targetScreen
+        anchorDisplayID = targetScreen.hyprDisplayID
+        anchorScreenFrame = targetScreen.frame
+        self.anchorBarFrame = anchorBarFrame
+        openDrawer(animate: animate)
+    }
+
     /// Opens drawer with slide-in animation from the right.
     public func openDrawer(animate: Bool = true) {
         guard !isOpen else { return }
+        if anchorScreenFrame == .zero, let screen = NSScreen.screens.first {
+            anchorScreen = screen
+            anchorDisplayID = screen.hyprDisplayID
+            anchorScreenFrame = screen.frame
+            anchorBarFrame = HyprBarWindow.shared.map { $0.frame }
+        }
         isOpen = true
 
         reloadHistory()
@@ -580,7 +624,10 @@ public final class NotificationCenterDrawer: NSPanel {
             volumeObserver = nil
         }
 
-        let (_, closedFrame) = calculateFrames()
+        let (_, closedFrame) = calculateFrames(
+            screen: anchorScreen,
+            anchorBarFrame: anchorBarFrame
+        )
 
         if animate {
             NSAnimationContext.runAnimationGroup({ ctx in
@@ -599,12 +646,35 @@ public final class NotificationCenterDrawer: NSPanel {
         }
     }
 
+    public func toggleDrawer(
+        screen: NSScreen?,
+        anchorBarFrame: NSRect
+    ) {
+        let requestedDisplayID = screen?.hyprDisplayID
+        if isOpen && requestedDisplayID == anchorDisplayID {
+            closeDrawer()
+            return
+        }
+        if isOpen {
+            closeDrawer(animate: false)
+        }
+        openDrawer(screen: screen, anchorBarFrame: anchorBarFrame)
+    }
+
     public func toggleDrawer() {
         if isOpen {
             closeDrawer()
-        } else {
-            openDrawer()
+            return
         }
+        let screen = NSScreen.screens.first
+        let barFrame = HyprBarWindow.shared?.frame
+            ?? NSRect(
+                x: screen?.frame.minX ?? 0,
+                y: (screen?.frame.maxY ?? 1080) - 37,
+                width: screen?.frame.width ?? 1920,
+                height: 32
+            )
+        openDrawer(screen: screen, anchorBarFrame: barFrame)
     }
 
     public override func keyDown(with event: NSEvent) {

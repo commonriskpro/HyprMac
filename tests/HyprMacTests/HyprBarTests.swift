@@ -213,7 +213,8 @@ final class HyprBarTests: XCTestCase {
         barView.updateNetwork()
         barView.updateVolume()
 
-        XCTAssertTrue(barView.networkLabel.stringValue.contains("  "))
+        XCTAssertFalse(barView.networkLabel.stringValue.isEmpty)
+        XCTAssertTrue(["", "󰤭", "󰤩"].contains { barView.networkLabel.stringValue.contains($0) })
         XCTAssertTrue(barView.cpuLabel.stringValue.contains("󰍛  "))
         XCTAssertTrue(barView.memLabel.stringValue.contains("  "))
         XCTAssertTrue(barView.volumeLabel.stringValue.contains("  "))
@@ -369,8 +370,23 @@ final class HyprBarTests: XCTestCase {
         XCTAssertNil(barView.calendarPopover)
     }
 
+    func testBarViewNetworkContainerClickTogglesWiFiPopover() {
+        let barView = BarView(frame: NSRect(x: 0, y: 0, width: 1440, height: 32), workspaceCount: 6)
+        defer { barView.stopTimers() }
+        XCTAssertTrue(barView.networkContainer.subviews.contains(barView.networkLabel))
+        XCTAssertNil(barView.wifiPopover)
+
+        barView.networkContainer.onClick?()
+        XCTAssertNotNil(barView.wifiPopover)
+        XCTAssertTrue(barView.wifiPopover?.isOpen == true)
+
+        barView.networkContainer.onClick?()
+        XCTAssertNil(barView.wifiPopover)
+    }
+
     func testMutualExclusionBetweenCalendarAndVolumePopovers() {
         let barView = BarView(frame: NSRect(x: 0, y: 0, width: 1440, height: 32), workspaceCount: 6)
+        defer { barView.stopTimers() }
 
         // Open calendar popover
         barView.openCalendarPopover()
@@ -387,10 +403,50 @@ final class HyprBarTests: XCTestCase {
         XCTAssertNotNil(barView.calendarPopover)
         XCTAssertNil(barView.volumePopover)
 
-        // stopTimers() closes both
+        // Open Wi-Fi popover -> both existing popovers close
+        barView.openWiFiPopover()
+        XCTAssertNil(barView.calendarPopover)
+        XCTAssertNil(barView.volumePopover)
+        XCTAssertNotNil(barView.wifiPopover)
+
+        // stopTimers() closes all top bar popovers
         barView.stopTimers()
         XCTAssertNil(barView.calendarPopover)
         XCTAssertNil(barView.volumePopover)
+        XCTAssertNil(barView.wifiPopover)
+    }
+
+    func testWiFiNetworkSortingAndSignalStrength() {
+        let networks = [
+            WiFiNetwork(ssid: "Cafe", rssi: -70, isSecure: true, isEnterprise: false, isKnown: false),
+            WiFiNetwork(ssid: "Open", rssi: -52, isSecure: false, isEnterprise: false, isKnown: false),
+            WiFiNetwork(ssid: "Cano", rssi: -80, isSecure: true, isEnterprise: false, isKnown: true)
+        ]
+
+        let sorted = WiFiPopoverPanel.sortedNetworks(networks, connectedSSID: "Cano")
+        XCTAssertEqual(sorted.map(\.ssid), ["Cano", "Open", "Cafe"])
+
+        XCTAssertEqual(WiFiPopoverPanel.signalIcon(for: -52), "󰤨")
+        XCTAssertEqual(WiFiPopoverPanel.signalIcon(for: -62), "󰤥")
+        XCTAssertEqual(WiFiPopoverPanel.signalIcon(for: -72), "󰤢")
+        XCTAssertEqual(WiFiPopoverPanel.signalIcon(for: -82), "󰤟")
+    }
+
+    func testWiFiPopoverPanelLifecycle() {
+        let panel = WiFiPopoverPanel(
+            anchorFrame: NSRect(x: 900, y: 1000, width: 80, height: 20),
+            screen: nil
+        )
+        panel.applyTheme()
+        panel.showPopover(animate: false)
+
+        XCTAssertEqual(panel.level, .popUpMenu)
+        XCTAssertEqual(panel.frame.width, WiFiPopoverPanel.panelWidth)
+        XCTAssertEqual(panel.frame.height, WiFiPopoverPanel.panelHeight)
+        XCTAssertGreaterThan(WiFiPopoverPanel.passwordPanelHeight, WiFiPopoverPanel.panelHeight)
+
+        panel.dismissPopover(animate: false)
+        XCTAssertFalse(panel.isOpen)
     }
 
     func testCalendarPopoverPanelNavigationAndHeader() {

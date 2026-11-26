@@ -23,7 +23,7 @@ final class ConfigParserTests: XCTestCase {
 
     func testDefaultDesktopRegistersWorkspaceBindings() {
         let config = HyprConfig.defaultDesktop
-        XCTAssertEqual(config.bindings.count, 29)
+        XCTAssertEqual(config.bindings.count, 32)
         XCTAssertTrue(config.bindings.contains(
             HyprBinding(mod: "ALT", key: "1", dispatcher: "workspace", args: "1")
         ))
@@ -32,6 +32,12 @@ final class ConfigParserTests: XCTestCase {
         ))
         XCTAssertTrue(config.bindings.contains(
             HyprBinding(mod: "ALT", key: "L", dispatcher: "movefocus", args: "right")
+        ))
+        XCTAssertTrue(config.bindings.contains(
+            HyprBinding(flags: "m", mod: "ALT", key: "mouse:272", dispatcher: "movewindow")
+        ))
+        XCTAssertTrue(config.bindings.contains(
+            HyprBinding(flags: "m", mod: "CTRL", key: "mouse:272", dispatcher: "movewindow")
         ))
     }
 

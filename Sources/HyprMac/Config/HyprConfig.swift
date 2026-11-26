@@ -560,7 +560,10 @@ public struct HyprConfig: Equatable, Sendable, CustomStringConvertible {
 
         bindings.append(HyprBinding(mod: "ALT", key: "V", dispatcher: "togglefloating"))
         bindings.append(HyprBinding(mod: "ALT", key: "F", dispatcher: "fullscreen"))
+        bindings.append(HyprBinding(mod: "ALT CTRL", key: "M", dispatcher: "movewindow", args: "mon:mouse"))
         bindings.append(HyprBinding(mod: "ALT", key: "TAB", dispatcher: "switch_to_last_workspace"))
+        bindings.append(HyprBinding(flags: "m", mod: "ALT", key: "mouse:272", dispatcher: "movewindow"))
+        bindings.append(HyprBinding(flags: "m", mod: "CTRL", key: "mouse:272", dispatcher: "movewindow"))
         config.bindings = bindings
         return config
     }

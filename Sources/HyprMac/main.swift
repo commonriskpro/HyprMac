@@ -369,21 +369,38 @@ func runBarDaemon() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
 
-    let bar = HyprBarWindow()
-    HyprBarWindow.shared = bar
+    let workspaceManager = WorkspaceManager.shared
+    let initialOutputs = DisplayOutput.currentDisplays()
+    workspaceManager.registerOutputs(initialOutputs)
+    workspaceManager.reconcileMonitors(availableDisplays: initialOutputs.map(\.displayID))
+
+    let registry = HyprBarRegistry(workspaceManager: workspaceManager)
     let defaultHyprConf = NSString(string: "~/.config/hypr/hyprland.conf").expandingTildeInPath
     if FileManager.default.fileExists(atPath: defaultHyprConf) {
         let cfg = ConfigParser.parseFile(atPath: defaultHyprConf)
-        bar.barView.barColors = cfg.barColors
-        bar.barView.applyTheme()
+        registry.applyConfiguration(theme: HyprTheme.shared, barColors: cfg.barColors)
     }
-    NotificationCenterManager.shared.start()
-    bar.showBar()
+    registry.synchronize()
+    registry.updateAllWorkspaceIndicators()
     print("""
-    [HyprMac] Native Waybar / HyprBar Active on Top Screen
+    [HyprMac] Native Waybar / HyprBar Active on Every Display
     [HyprMac] Workspaces: [1..6] | Clock | Battery | Active Window
     [HyprMac] Press Ctrl+C to terminate.
     """)
+
+    let screenObserver = NotificationCenter.default.addObserver(
+        forName: NSApplication.didChangeScreenParametersNotification,
+        object: nil,
+        queue: .main
+    ) { _ in
+        MainActor.assumeIsolated {
+            let outputs = DisplayOutput.currentDisplays()
+            workspaceManager.registerOutputs(outputs)
+            workspaceManager.reconcileMonitors(availableDisplays: outputs.map(\.displayID))
+            registry.synchronize(screens: NSScreen.screens)
+            registry.updateAllWorkspaceIndicators()
+        }
+    }
 
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
@@ -391,7 +408,8 @@ func runBarDaemon() {
     let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
     sigintSource.setEventHandler {
         print("\n[HyprMac] Closing HyprBar...")
-        bar.hideBar()
+        NotificationCenter.default.removeObserver(screenObserver)
+        registry.hideAllBars()
         exit(0)
     }
     sigintSource.resume()
@@ -399,25 +417,45 @@ func runBarDaemon() {
     final class BarDaemonController: @unchecked Sendable {
         var lastWid: CGWindowID = 0
         var lastTitle: String = ""
-        let bar: HyprBarWindow
+        var lastAppName: String = ""
+        var lastDisplayID: CGDirectDisplayID = 0
+        var lastBounds: CGRect = .zero
+        let registry: HyprBarRegistry
 
-        init(bar: HyprBarWindow) {
-            self.bar = bar
+        init(registry: HyprBarRegistry) {
+            self.registry = registry
         }
 
         @MainActor
         func update() {
             if let focused = WindowDetector.shared.getFocusedWindow() {
-                if focused.windowID != lastWid || focused.title != lastTitle {
+                let displayID = WorkspaceManager.shared.displayID(forWindowFrame: focused.bounds)
+                    ?? WorkspaceManager.shared.focusedMonitorID
+                if focused.windowID != lastWid ||
+                    focused.title != lastTitle ||
+                    focused.appName != lastAppName ||
+                    displayID != lastDisplayID ||
+                    focused.bounds != lastBounds {
                     lastWid = focused.windowID
                     lastTitle = focused.title
-                    bar.updateActiveWindow(title: focused.title, app: focused.appName)
+                    lastAppName = focused.appName
+                    lastDisplayID = displayID
+                    lastBounds = focused.bounds
+                    registry.updateActiveWindow(
+                        for: displayID,
+                        content: BarWindowContent(
+                            title: focused.title,
+                            appName: focused.appName,
+                            windowID: focused.windowID,
+                            bounds: focused.bounds
+                        )
+                    )
                 }
             }
         }
     }
 
-    let controller = BarDaemonController(bar: bar)
+    let controller = BarDaemonController(registry: registry)
     let axObserver = AXEventObserver()
     axObserver.onTitleChanged = { controller.update() }
     axObserver.onFocusedWindowChanged = { controller.update() }

@@ -5,6 +5,12 @@ import QuartzCore
 @MainActor
 public class ClickablePill: NSView {
     public var onClick: (() -> Void)?
+    public var isEnabled: Bool = true {
+        didSet {
+            alphaValue = isEnabled ? 1.0 : 0.45
+            needsDisplay = true
+        }
+    }
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         return true
@@ -15,6 +21,7 @@ public class ClickablePill: NSView {
     }
 
     public override func mouseUp(with event: NSEvent) {
+        guard isEnabled else { return }
         let loc = convert(event.locationInWindow, from: nil)
         if bounds.contains(loc) {
             onClick?()
@@ -22,7 +29,7 @@ public class ClickablePill: NSView {
     }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isHidden, alphaValue > 0.0 else { return nil }
+        guard isEnabled, !isHidden, alphaValue > 0.0 else { return nil }
         if let target = super.hitTest(point) {
             if target == self || target.isDescendant(of: self) {
                 return self

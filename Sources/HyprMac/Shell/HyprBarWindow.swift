@@ -12,8 +12,22 @@ public enum HyprBarStyle: Sendable, Equatable {
 /// Transparent, non-activating system overlay panel displaying the Waybar 3-island floating status bar
 @MainActor
 public final class HyprBarWindow: NSPanel {
-    nonisolated(unsafe) public static weak var shared: HyprBarWindow?
+    nonisolated(unsafe) private static weak var compatibilityShared: HyprBarWindow?
+    private static var sharedProvider: (@MainActor () -> HyprBarWindow?)?
+
+    /// Compatibility accessor. A registry-backed provider returns the focused
+    /// monitor's bar (or the primary bar); direct construction remains supported.
+    public static var shared: HyprBarWindow? {
+        get { sharedProvider?() ?? compatibilityShared }
+        set { compatibilityShared = newValue }
+    }
+
+    static func installSharedProvider(_ provider: @escaping @MainActor () -> HyprBarWindow?) {
+        sharedProvider = provider
+    }
+
     public let barView: BarView
+    public private(set) var displayID: CGDirectDisplayID?
 
     public private(set) var isFullscreenAutoHide: Bool = false
     public private(set) var isRevealedInFullscreen: Bool = false
@@ -33,14 +47,28 @@ public final class HyprBarWindow: NSPanel {
         didSet { reposition() }
     }
 
-    /// Bar's bottom edge in CoreGraphics coordinates (top = 0)
+    public var safeAreaInsets: BarSafeAreaInsets {
+        let insets = targetScreen?.safeAreaInsets ?? NSEdgeInsets()
+        return BarSafeAreaInsets(
+            top: insets.top,
+            left: insets.left,
+            bottom: insets.bottom,
+            right: insets.right
+        )
+    }
+
+    /// Height reserved from the physical screen top to the bar's bottom edge.
+    public var barReservedHeight: CGFloat {
+        BarWindowGeometry.reservedHeight(
+            safeAreaInsets: safeAreaInsets,
+            style: barStyle,
+            height: barHeight
+        )
+    }
+
+    /// Compatibility name for the canonical reserved height.
     public var barBottomY: CGFloat {
-        switch barStyle {
-        case .floatingPill(_, let topMargin):
-            return topMargin + barHeight
-        case .docked:
-            return barHeight
-        }
+        barReservedHeight
     }
 
     public weak var targetScreen: NSScreen? {
@@ -51,14 +79,17 @@ public final class HyprBarWindow: NSPanel {
     public override var canBecomeMain: Bool { false }
 
     public init(
-        screen: NSScreen? = NSScreen.main,
+        screen: NSScreen? = nil,
+        displayID: CGDirectDisplayID? = nil,
         height: CGFloat = 32.0,
         style: HyprBarStyle = .floatingPill(horizontalMargin: 8.0, topMargin: 5.0),
-        workspaceCount: Int = 6
+        workspaceCount: Int = 9
     ) {
         self.barHeight = height
         self.barStyle = style
-        self.targetScreen = screen ?? NSScreen.main
+        let resolvedScreen = screen ?? NSScreen.screens.first
+        self.targetScreen = resolvedScreen
+        self.displayID = displayID ?? resolvedScreen?.hyprDisplayID
         self.barView = BarView(frame: .zero, workspaceCount: workspaceCount)
 
         super.init(
@@ -78,47 +109,31 @@ public final class HyprBarWindow: NSPanel {
 
         Self.shared = self
         reposition()
-        setupScreenNotifications()
     }
 
     deinit {
         stopFullscreenMouseTracking()
-        if Self.shared === self {
-            Self.shared = nil
-        }
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func setupScreenNotifications() {
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleScreenParametersChanged),
-            name: NSApplication.didChangeScreenParametersNotification,
-            object: nil
-        )
-    }
-
-    @objc private func handleScreenParametersChanged(_ notification: Notification) {
-        reposition()
+    public func attach(screen: NSScreen, displayID: CGDirectDisplayID) {
+        self.displayID = displayID
+        if targetScreen !== screen {
+            targetScreen = screen
+        } else {
+            reposition()
+        }
     }
 
     /// Computes the normal resting visible frame for the status bar anchored to the top of screenFrame
     public func restingFrame(for screenFrame: NSRect) -> NSRect {
-        switch barStyle {
-        case .floatingPill(let horizontalMargin, let topMargin):
-            let width = Swift.max(400.0, screenFrame.width - (2.0 * horizontalMargin))
-            let x = screenFrame.origin.x + horizontalMargin
-            let y = screenFrame.origin.y + screenFrame.height - barHeight - topMargin
-            barView.cornerRadius = 5.0
-            return NSRect(x: x, y: y, width: width, height: barHeight)
-
-        case .docked:
-            let width = screenFrame.width
-            let x = screenFrame.origin.x
-            let y = screenFrame.origin.y + screenFrame.height - barHeight
-            barView.cornerRadius = 5.0
-            return NSRect(x: x, y: y, width: width, height: barHeight)
-        }
+        barView.cornerRadius = 5.0
+        return BarWindowGeometry.restingFrame(
+            screenFrame: screenFrame,
+            safeAreaInsets: safeAreaInsets,
+            style: barStyle,
+            height: barHeight
+        )
     }
 
     /// Computes the offscreen hidden frame tucked just above the top edge of screenFrame
@@ -134,7 +149,7 @@ public final class HyprBarWindow: NSPanel {
 
     /// Recalculates and repositions the panel anchored to the top of the target monitor
     public func reposition() {
-        let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = targetScreen
         guard let screenFrame = screen?.frame, screenFrame.width > 0, screenFrame.height > 0 else {
             return
         }
@@ -149,9 +164,7 @@ public final class HyprBarWindow: NSPanel {
             alphaValue = 1.0
             ignoresMouseEvents = false
             orderFrontRegardless()
-            if KeybindManager.shared.isMenuBarSuppressed {
-                _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
-            }
+            reapplyMenuBarExemption()
         }
 
         if frame != newFrame {
@@ -166,6 +179,7 @@ public final class HyprBarWindow: NSPanel {
         guard isFullscreenAutoHide != enabled else { return }
 
         if enabled {
+            closeAllPopovers(animate: false)
             isFullscreenAutoHide = true
             isRevealedInFullscreen = false
             startFullscreenMouseTracking()
@@ -176,10 +190,8 @@ public final class HyprBarWindow: NSPanel {
             stopFullscreenMouseTracking()
             orderFrontRegardless()
             ignoresMouseEvents = false
-            if KeybindManager.shared.isMenuBarSuppressed {
-                _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
-            }
-            let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first
+            reapplyMenuBarExemption()
+            let screen = targetScreen
             if let screenFrame = screen?.frame, screenFrame.width > 0, screenFrame.height > 0 {
                 let targetRect = restingFrame(for: screenFrame)
                 if animated {
@@ -204,11 +216,9 @@ public final class HyprBarWindow: NSPanel {
         isRevealedInFullscreen = true
         orderFrontRegardless()
         ignoresMouseEvents = false
-        if KeybindManager.shared.isMenuBarSuppressed {
-            _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
-        }
+        reapplyMenuBarExemption()
 
-        let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = targetScreen
         guard let screenFrame = screen?.frame, screenFrame.width > 0, screenFrame.height > 0 else {
             return
         }
@@ -230,11 +240,12 @@ public final class HyprBarWindow: NSPanel {
     /// Conceals the bar back to offscreen position in fullscreen auto-hide
     public func concealInFullscreen(animated: Bool = true) {
         guard isFullscreenAutoHide else { return }
+        closeAllPopovers(animate: false)
         cancelPendingHide()
         isRevealedInFullscreen = false
         ignoresMouseEvents = true
 
-        let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = targetScreen
         guard let screenFrame = screen?.frame, screenFrame.width > 0, screenFrame.height > 0 else {
             return
         }
@@ -260,7 +271,7 @@ public final class HyprBarWindow: NSPanel {
         immediateHide: Bool = false
     ) {
         guard isFullscreenAutoHide else { return }
-        let screen = targetScreen ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = targetScreen
         guard let screenFrame = screen?.frame, screenFrame.width > 0, screenFrame.height > 0 else {
             return
         }
@@ -333,7 +344,7 @@ public final class HyprBarWindow: NSPanel {
             guard let self = self else { return }
             self.pendingHideWorkItem = nil
             let loc = NSEvent.mouseLocation
-            let screen = self.targetScreen ?? NSScreen.main ?? NSScreen.screens.first
+            let screen = self.targetScreen
             guard let sFrame = screen?.frame else {
                 self.concealInFullscreen(animated: animated)
                 return
@@ -355,11 +366,8 @@ public final class HyprBarWindow: NSPanel {
         reposition()
         orderFrontRegardless()
         ignoresMouseEvents = false
-        if KeybindManager.shared.isMenuBarSuppressed {
-            _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
-        }
+        reapplyMenuBarExemption()
         barView.startTimers()
-        NotificationCenterManager.shared.start()
     }
 
     /// Hides the bar and halts background timers
@@ -379,6 +387,16 @@ public final class HyprBarWindow: NSPanel {
     /// Updates focused application name and window title
     public func updateActiveWindow(title: String, app: String) {
         barView.updateActiveWindow(title: title, app: app)
+    }
+
+    public func reapplyMenuBarExemption() {
+        if KeybindManager.shared.isMenuBarSuppressed {
+            _ = SkyLightBridge.shared.setMenuBarSuppressed(true)
+        }
+    }
+
+    public func closeAllPopovers(animate: Bool = false) {
+        barView.closeAllPopovers(animate: animate)
     }
 }
 
