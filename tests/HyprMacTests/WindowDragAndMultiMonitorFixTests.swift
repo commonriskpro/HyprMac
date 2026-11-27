@@ -281,6 +281,29 @@ final class WindowDragAndMultiMonitorFixTests: XCTestCase {
         )
     }
 
+    func testShouldCompleteWindowDragRequiresWindowFrameChange() {
+        let start = CGRect(x: 10, y: 40, width: 700, height: 800)
+
+        XCTAssertFalse(
+            CompositorDaemon.shouldCompleteWindowDrag(
+                startFrame: start,
+                currentFrame: start
+            )
+        )
+        XCTAssertFalse(
+            CompositorDaemon.shouldCompleteWindowDrag(
+                startFrame: start,
+                currentFrame: CGRect(x: 11.5, y: 40.5, width: 700, height: 800)
+            )
+        )
+        XCTAssertTrue(
+            CompositorDaemon.shouldCompleteWindowDrag(
+                startFrame: start,
+                currentFrame: CGRect(x: 120, y: 40, width: 700, height: 800)
+            )
+        )
+    }
+
     func testUpdateLayoutConfigPropagatesToEngines() {
         let (wm, _, _) = makeSideBySideTopology()
         wm.setLayoutTarget(.master, on: secondaryID)

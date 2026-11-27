@@ -1187,15 +1187,17 @@ public final class CompositorDaemon {
                 let pid = workspaceManager.getPID(for: wid)
                 if isDragging {
                     let droppedBounds = WindowDetector.shared.getWindowBounds(windowID: wid, pid: pid) ?? dragStartFrame ?? .zero
-                    let dropAppKitPoint = NSEvent.mouseLocation
-                    let dropCGPoint = currentCGPointerLocation()
-                    _ = workspaceManager.completeWindowDrag(
-                        windowID: wid,
-                        dropAppKitPoint: dropAppKitPoint,
-                        dropCGPoint: dropCGPoint,
-                        currentFrame: droppedBounds
-                    )
-                    barRegistry.updateAllWorkspaceIndicators()
+                    if Self.shouldCompleteWindowDrag(startFrame: dragStartFrame, currentFrame: droppedBounds) {
+                        let dropAppKitPoint = NSEvent.mouseLocation
+                        let dropCGPoint = currentCGPointerLocation()
+                        _ = workspaceManager.completeWindowDrag(
+                            windowID: wid,
+                            dropAppKitPoint: dropAppKitPoint,
+                            dropCGPoint: dropCGPoint,
+                            currentFrame: droppedBounds
+                        )
+                        barRegistry.updateAllWorkspaceIndicators()
+                    }
                 } else {
                     // Window clicked or shifted < 8pt. Check if shifted > 2.0pt and snap back
                     let displayID = workspaceManager.displayID(forWindow: wid)
@@ -1989,6 +1991,21 @@ public final class CompositorDaemon {
         activeDragWindowID: CGWindowID?
     ) -> Bool {
         !forceRetile && activeDragWindowID != nil
+    }
+
+    /// Only treat a left-button drag as a window move when the window frame
+    /// actually changed; in-window drags (e.g. dragging a screenshot or file
+    /// into another app) leave the source window frame stationary.
+    nonisolated static func shouldCompleteWindowDrag(
+        startFrame: CGRect?,
+        currentFrame: CGRect?,
+        tolerance: CGFloat = 2.0
+    ) -> Bool {
+        guard let startFrame, let currentFrame else { return false }
+        return abs(currentFrame.origin.x - startFrame.origin.x) > tolerance ||
+            abs(currentFrame.origin.y - startFrame.origin.y) > tolerance ||
+            abs(currentFrame.width - startFrame.width) > tolerance ||
+            abs(currentFrame.height - startFrame.height) > tolerance
     }
 
     // MARK: - Graceful Shutdown
