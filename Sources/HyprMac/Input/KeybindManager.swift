@@ -956,112 +956,35 @@ public final class KeybindManager: @unchecked Sendable {
 
             let closeAction: @MainActor () -> Void = {
                 if isFinder {
-                    // Direct targeted osascript closing the exact focused Finder window ID
-                    let p = Process()
-                    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                    p.arguments = ["-e", "tell application \"Finder\" to close (first window whose id is \(wid))"]
-                    try? p.run()
+                    if !WindowCommandActions.pressCloseButton(pid: pid, windowID: wid) {
+                        WindowCommandActions.closeFinderWindow(windowID: wid)
+                    }
                     return
                 }
 
                 // If user pressed Q (Alt+Q / Cmd+Q -> Quit / Terminate active app):
                 if isQuit {
-                    if let app = NSRunningApplication(processIdentifier: pid) {
-                        let terminated = app.terminate()
-                        if terminated { return }
-                    }
-                    let p = Process()
-                    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                    p.arguments = ["-e", "tell application \"System Events\" to keystroke \"q\" using command down"]
-                    try? p.run()
+                    if NSRunningApplication(processIdentifier: pid)?.terminate() == true { return }
+                    WindowCommandActions.quitViaKeystroke(pid: pid)
                     return
                 }
 
                 // For window close (Alt+W / Cmd+W):
-                let appElement = AXUIElementCreateApplication(pid)
-                AXUIElementSetMessagingTimeout(appElement, 0.05)
-                var closed = false
-
-                func isButtonActionable(_ btn: AXUIElement) -> Bool {
-                    var enabledVal: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(btn, kAXEnabledAttribute as CFString, &enabledVal) == .success,
-                       let enabled = enabledVal as? Bool {
-                        return enabled
-                    }
-                    return false
-                }
-
-                // 1. Try focused window's AXCloseButton if enabled
+                // 1. Focused window's close button, when it is the window we resolved.
+                let appElement = WindowCommandActions.applicationElement(pid: pid)
                 var winVal: AnyObject?
                 if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winVal) == .success,
-                   let win = winVal {
-                    var closeBtnVal: AnyObject?
-                    if AXUIElementCopyAttributeValue(win as! AXUIElement, kAXCloseButtonAttribute as CFString, &closeBtnVal) == .success,
-                       let closeBtn = closeBtnVal,
-                       isButtonActionable(closeBtn as! AXUIElement) {
-                        let err = AXUIElementPerformAction(closeBtn as! AXUIElement, kAXPressAction as CFString)
-                        if err == .success {
-                            closed = true
-                        }
-                    }
+                   let win = winVal,
+                   WindowCommandActions.pressCloseButton(of: win as! AXUIElement) {
+                    return
                 }
 
-                // 2. Search application windows for the element matching wid
-                if !closed {
-                    var winListVal: AnyObject?
-                    if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &winListVal) == .success,
-                       let wins = winListVal as? [AXUIElement] {
-                        for w in wins {
-                            if WindowDetector.shared.getWindowID(for: w) == wid {
-                                var closeBtnVal: AnyObject?
-                                if AXUIElementCopyAttributeValue(w, kAXCloseButtonAttribute as CFString, &closeBtnVal) == .success,
-                                   let closeBtn = closeBtnVal,
-                                   isButtonActionable(closeBtn as! AXUIElement) {
-                                    let err = AXUIElementPerformAction(closeBtn as! AXUIElement, kAXPressAction as CFString)
-                                    if err == .success {
-                                        closed = true
-                                        break
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // 2. The app window matching wid.
+                if WindowCommandActions.pressCloseButton(pid: pid, windowID: wid) { return }
 
-                // 3. Fallback: Trigger standard macOS menu items ("Close Window" / "Close") or Cmd+W
-                if !closed {
-                    let p = Process()
-                    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                    let script = """
-                    tell application "System Events"
-                        set procList to (every application process whose unix id is \(pid))
-                        if (count of procList) > 0 then
-                            set targetProc to item 1 of procList
-                            try
-                                click menu item "Close Window" of menu "File" of menu bar 1 of targetProc
-                                return
-                            end try
-                            try
-                                click menu item "Close" of menu "File" of menu bar 1 of targetProc
-                                return
-                            end try
-                            try
-                                click menu item "Close Window" of menu "Window" of menu bar 1 of targetProc
-                                return
-                            end try
-                            try
-                                click menu item "Close" of menu "Window" of menu bar 1 of targetProc
-                                return
-                            end try
-                        end if
-                        keystroke "w" using command down
-                    end tell
-                    """
-                    p.arguments = ["-e", script]
-                    try? p.run()
-                }
+                // 3. Fallback: "Close Window" / "Close" menu item, then Cmd+W, off the main thread.
+                WindowCommandActions.closeViaMenuOrKeystroke(pid: pid)
             }
-
 
             runOnMainActor { [weak self] in
                 // 1. Immediately trigger the close action on the target application
@@ -1093,15 +1016,13 @@ public final class KeybindManager: @unchecked Sendable {
         // Strategy 2: Fallback to NSWorkspace frontmost application
         if let frontApp = NSWorkspace.shared.frontmostApplication {
             let isFinder = frontApp.bundleIdentifier?.lowercased() == "com.apple.finder" || frontApp.localizedName?.lowercased() == "finder"
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             if isFinder {
-                p.arguments = ["-e", "tell application \"Finder\" to close front window"]
+                WindowCommandActions.closeFinderWindow(windowID: nil)
+            } else if requestedKey.lowercased() == "q" {
+                WindowCommandActions.quitViaKeystroke(pid: frontApp.processIdentifier)
             } else {
-                let key = requestedKey.lowercased() == "q" ? "q" : "w"
-                p.arguments = ["-e", "tell application \"System Events\" to keystroke \"\(key)\" using command down"]
+                WindowCommandActions.closeViaMenuOrKeystroke(pid: frontApp.processIdentifier)
             }
-            try? p.run()
             return
         }
     }
@@ -1130,23 +1051,7 @@ public final class KeybindManager: @unchecked Sendable {
                     }
                 }
                 if !minimized {
-                    let p = Process()
-                    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                    let script = """
-                    tell application "System Events"
-                        set procList to (every application process whose unix id is \(info.processID))
-                        if (count of procList) > 0 then
-                            set targetProc to item 1 of procList
-                            try
-                                click menu item "Minimize" of menu "Window" of menu bar 1 of targetProc
-                                return
-                            end try
-                        end if
-                        keystroke "m" using command down
-                    end tell
-                    """
-                    p.arguments = ["-e", script]
-                    try? p.run()
+                    WindowCommandActions.minimizeViaMenuOrKeystroke(pid: info.processID)
                 }
                 self?.onWindowMinimize?(wid)
                 MainActor.assumeIsolated {
