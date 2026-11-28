@@ -116,10 +116,12 @@ public final class ClientDecorationLoader: @unchecked Sendable {
         } else {
             var pathBuf = [CChar](repeating: 0, count: 4096)
             let ret = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-            let procPath = ret > 0 ? String(cString: pathBuf) : ""
+            let procPath = ret > 0
+                ? String(decoding: pathBuf.prefix(Int(ret)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                : ""
             let procName = URL(fileURLWithPath: procPath).lastPathComponent.lowercased()
             if !procName.isEmpty && isIgnored(appName: procName, bundleId: "") {
-                print("[HyprMac] Skipping client attachment for ignored PID \(pid): \(procName)")
+                HyprLog.info(.decoration, "Skipping client attachment for ignored PID \(pid): \(procName)")
                 fflush(stdout)
                 return
             }
@@ -189,7 +191,7 @@ public final class ClientDecorationLoader: @unchecked Sendable {
         }
 
         guard let baseDylib = resolveBinary(name: "libhyprclient.dylib") else {
-            print("[HyprMac] libhyprclient.dylib not found. Skipping client attachment.")
+            HyprLog.error(.decoration, "libhyprclient.dylib not found. Skipping client attachment.")
             fflush(stdout)
             lock.lock()
             attachedPIDs.remove(pid)
@@ -230,14 +232,14 @@ public final class ClientDecorationLoader: @unchecked Sendable {
 
         // 1. Try instantaneous privileged helper socket (zero fork/exec subprocesses)
         if injectViaHelperSocket(pid: pid, dylibPath: targetDylib) {
-            print("[HyprMac] Successfully attached client decoration stripper via helper daemon to " + appName + " (PID: " + String(pid) + ")")
+            HyprLog.info(.decoration, "Successfully attached client decoration stripper via helper daemon to " + appName + " (PID: " + String(pid) + ")")
             fflush(stdout)
             return
         }
 
         // 2. Fallback to CLI process execution if helper socket is unavailable
         guard let injectBin = resolveBinary(name: "hypr-inject") else {
-            print("[HyprMac] hypr-inject binary not found. Skipping client attachment.")
+            HyprLog.error(.decoration, "hypr-inject binary not found. Skipping client attachment.")
             fflush(stdout)
             lock.lock()
             attachedPIDs.remove(pid)
@@ -252,14 +254,14 @@ public final class ClientDecorationLoader: @unchecked Sendable {
         task.standardError = FileHandle.nullDevice
 
         task.terminationHandler = { [weak self] proc in
-            guard let self = self else { return }
+            guard self != nil else { return }
             if proc.terminationStatus == 0 {
-                print("[HyprMac] Successfully attached client decoration stripper to " + appName + " (PID: " + String(pid) + ")")
+                HyprLog.info(.decoration, "Successfully attached client decoration stripper to " + appName + " (PID: " + String(pid) + ")")
                 fflush(stdout)
             } else {
                 // Keep pid in attachedPIDs until the app terminates so system/SIP-protected
                 // apps (e.g. Finder, Safari) are not retried on every focus change.
-                print("[HyprMac] Failed to attach client decoration stripper to " + appName + " (PID: " + String(pid) + ", exit " + String(proc.terminationStatus) + ")")
+                HyprLog.error(.decoration, "Failed to attach client decoration stripper to " + appName + " (PID: " + String(pid) + ", exit " + String(proc.terminationStatus) + ")")
                 fflush(stdout)
             }
         }
@@ -267,7 +269,7 @@ public final class ClientDecorationLoader: @unchecked Sendable {
         do {
             try task.run()
         } catch {
-            print("[HyprMac] Error invoking hypr-inject for " + appName + " (PID: " + String(pid) + "): " + error.localizedDescription)
+            HyprLog.error(.decoration, "Error invoking hypr-inject for " + appName + " (PID: " + String(pid) + "): " + error.localizedDescription)
             fflush(stdout)
         }
     }

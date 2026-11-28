@@ -370,7 +370,7 @@ public final class MusicMonitor: NSObject {
                 if error == nil {
                     success = true
                 } else {
-                    print("[MusicMonitor] AppleScript error: \(String(describing: error)), falling back to MediaRemote / hardware media keys")
+                    HyprLog.warning(.music, "AppleScript error: \(String(describing: error)), falling back to MediaRemote / hardware media keys")
                 }
             }
             if !success {

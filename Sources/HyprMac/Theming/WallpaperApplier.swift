@@ -19,7 +19,7 @@ public enum WallpaperApplier {
             }
             try path.write(toFile: cachePath, atomically: true, encoding: .utf8)
         } catch {
-            fputs("[-] [WallpaperApplier] Failed to write cache to \(cachePath): \(error)\n", stderr)
+            HyprLog.error(.wallpaperApplier, "Failed to write cache to \(cachePath): \(error)")
         }
 
         let fileURL = URL(fileURLWithPath: path)
@@ -27,7 +27,7 @@ public enum WallpaperApplier {
             do {
                 try NSWorkspace.shared.setDesktopImageURL(fileURL, for: screen, options: [:])
             } catch {
-                fputs("[-] [WallpaperApplier] Failed to set desktop image for screen '\(screen.localizedName)': \(error)\n", stderr)
+                HyprLog.error(.wallpaperApplier, "Failed to set desktop image for screen '\(screen.localizedName)': \(error)")
             }
         }
     }

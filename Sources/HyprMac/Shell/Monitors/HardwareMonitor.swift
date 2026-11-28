@@ -31,7 +31,7 @@ public enum HardwareMonitor {
             }
         }
         guard kerr == KERN_SUCCESS else {
-            fputs("HardwareMonitor: host_statistics(HOST_CPU_LOAD_INFO) failed with kern_return_t: \(kerr)\n", stderr)
+            HyprLog.error(.hardware, "host_statistics(HOST_CPU_LOAD_INFO) failed with kern_return_t: \(kerr)")
             return 0
         }
 
@@ -72,7 +72,7 @@ public enum HardwareMonitor {
             }
         }
         guard kerr == KERN_SUCCESS else {
-            fputs("HardwareMonitor: host_statistics64(HOST_VM_INFO64) failed with kern_return_t: \(kerr)\n", stderr)
+            HyprLog.error(.hardware, "host_statistics64(HOST_VM_INFO64) failed with kern_return_t: \(kerr)")
             return 0
         }
         let pageSize = UInt64(getpagesize())
@@ -82,7 +82,7 @@ public enum HardwareMonitor {
         let usedBytes = active + wired + compressed
         let totalBytes = ProcessInfo.processInfo.physicalMemory
         guard totalBytes > 0 else {
-            fputs("HardwareMonitor: physicalMemory is 0\n", stderr)
+            HyprLog.error(.hardware, "physicalMemory is 0")
             return 0
         }
         let pct = Int((Double(usedBytes) / Double(totalBytes)) * 100.0)

@@ -291,7 +291,7 @@ public final class KeybindManager: @unchecked Sendable {
     ) -> UUID? {
         let flags = KeyCodeMapping.parseModifiers(mod)
         guard let keyCode = KeyCodeMapping.keyCode(for: key) else {
-            print("[KeybindManager] Unknown key name: '\(key)'")
+            HyprLog.warning(.keybind, "Unknown key name: '\(key)'")
             return nil
         }
         let desc = description.isEmpty ? "\(mod) + \(key)" : description
@@ -624,14 +624,14 @@ public final class KeybindManager: @unchecked Sendable {
 
         guard let machPort = tap else {
             if !hasLoggedTapFailure {
-                print("[KeybindManager] Failed to create CGEvent tap. Accessibility permission required.")
+                HyprLog.error(.keybind, "Failed to create CGEvent tap. Accessibility permission required.")
                 hasLoggedTapFailure = true
             }
             lock.unlock()
             return false
         }
         hasLoggedTapFailure = false
-        print("[+] [KeybindManager] CGEvent tap created and active.")
+        HyprLog.info(.keybind, "CGEvent tap created and active.")
 
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, machPort, 0) else {
             CFMachPortInvalidate(machPort)
@@ -1350,7 +1350,7 @@ public final class KeybindManager: @unchecked Sendable {
     /// Focuses the neighboring window in the given direction string (l, r, u, d, left, right, up, down).
     public func movefocus(direction: String) {
         guard let dir = Direction.from(string: direction) else {
-            print("[KeybindManager] Unknown direction for movefocus: '\(direction)'")
+            HyprLog.warning(.keybind, "Unknown direction for movefocus: '\(direction)'")
             return
         }
         movefocus(direction: dir)
@@ -1408,7 +1408,7 @@ public final class KeybindManager: @unchecked Sendable {
     /// Swaps the focused window with its neighbor using a direction string.
     public func swapwindow(direction: String) {
         guard let dir = Direction.from(string: direction) else {
-            print("[KeybindManager] Unknown direction for swapwindow: '\(direction)'")
+            HyprLog.warning(.keybind, "Unknown direction for swapwindow: '\(direction)'")
             return
         }
         swapwindow(direction: dir)

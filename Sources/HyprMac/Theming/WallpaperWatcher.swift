@@ -60,7 +60,7 @@ public final class WallpaperWatcher: @unchecked Sendable {
 
             let storePath = NSString(string: "~/Library/Application Support/com.apple.wallpaper/Store").expandingTildeInPath
             guard FileManager.default.fileExists(atPath: storePath) else {
-                print("[-] [WallpaperWatcher] Wallpaper store path does not exist: \(storePath)")
+                HyprLog.error(.wallpaper, "Wallpaper store path does not exist: \(storePath)")
                 return
             }
 
@@ -97,7 +97,7 @@ public final class WallpaperWatcher: @unchecked Sendable {
                 0.5, // 0.5s latency debouncing
                 FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
             ) else {
-                print("[-] [WallpaperWatcher] Failed to create FSEventStream for \(storePath)")
+                HyprLog.error(.wallpaper, "Failed to create FSEventStream for \(storePath)")
                 return
             }
 
@@ -108,9 +108,9 @@ public final class WallpaperWatcher: @unchecked Sendable {
                 self.streamRef = stream
                 self.callbackBox = box
                 self.streamLock.unlock()
-                print("[+] [WallpaperWatcher] Kernel FSEvents watcher active on \(storePath) (0.5s debounce)")
+                HyprLog.info(.wallpaper, "Kernel FSEvents watcher active on \(storePath) (0.5s debounce)")
             } else {
-                print("[-] [WallpaperWatcher] Failed to start FSEventStream")
+                HyprLog.error(.wallpaper, "Failed to start FSEventStream")
                 FSEventStreamInvalidate(stream)
                 FSEventStreamRelease(stream)
             }
@@ -133,7 +133,7 @@ public final class WallpaperWatcher: @unchecked Sendable {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
-            print("[+] [WallpaperWatcher] FSEventStream stopped and released cleanly")
+            HyprLog.info(.wallpaper, "FSEventStream stopped and released cleanly")
         }
 
         if DispatchQueue.getSpecific(key: queueKey) != nil {
@@ -165,7 +165,7 @@ public final class WallpaperWatcher: @unchecked Sendable {
         let standardizedPath = Self.canonicalizePath(from: url)
 
         guard FileManager.default.fileExists(atPath: standardizedPath) else {
-            print("[-] [WallpaperWatcher] Desktop picture does not exist at path: \(standardizedPath)")
+            HyprLog.error(.wallpaper, "Desktop picture does not exist at path: \(standardizedPath)")
             return
         }
 
@@ -188,7 +188,7 @@ public final class WallpaperWatcher: @unchecked Sendable {
         let cachePath = NSString(string: "~/.cache/current_wallpaper").expandingTildeInPath
         try? standardizedPath.write(toFile: cachePath, atomically: true, encoding: .utf8)
 
-        print("[+] [WallpaperWatcher] Wallpaper transition detected: \(standardizedPath)")
+        HyprLog.info(.wallpaper, "Wallpaper transition detected: \(standardizedPath)")
 
         let candidates = [
             NSString(string: "~/.config/hypr/scripts/wallset.sh").expandingTildeInPath,
@@ -198,7 +198,7 @@ public final class WallpaperWatcher: @unchecked Sendable {
             FileManager.default.currentDirectoryPath + "/scripts/wallset.sh"
         ]
         guard let wallsetScript = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-            print("[-] [WallpaperWatcher] wallset.sh script not found in candidate paths")
+            HyprLog.error(.wallpaper, "wallset.sh script not found in candidate paths")
             self.isExecuting = false
             return
         }
@@ -223,11 +223,11 @@ public final class WallpaperWatcher: @unchecked Sendable {
             }
 
             guard proc.terminationStatus == 0 else {
-                print("[-] [WallpaperWatcher] wallset.sh exited with status \(proc.terminationStatus)")
+                HyprLog.error(.wallpaper, "wallset.sh exited with status \(proc.terminationStatus)")
                 return
             }
 
-            print("[+] [WallpaperWatcher] wallset.sh finished. Refreshing live themes...")
+            HyprLog.info(.wallpaper, "wallset.sh finished. Refreshing live themes...")
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     HyprTheme.shared.reload()
@@ -246,7 +246,7 @@ public final class WallpaperWatcher: @unchecked Sendable {
             try process.run()
         } catch {
             self.isExecuting = false
-            print("[-] [WallpaperWatcher] Failed to spawn wallset.sh process: \(error)")
+            HyprLog.error(.wallpaper, "Failed to spawn wallset.sh process: \(error)")
         }
     }
 

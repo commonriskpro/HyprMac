@@ -302,7 +302,7 @@ public final class CompositorDaemon {
         let lockFd = acquireLockOrExit()
 
         if !WindowDetector.isProcessTrusted() {
-            print("[!] Warning: Accessibility permissions required. Requesting...")
+            HyprLog.warning(.daemon, "Accessibility permissions required. Requesting...")
             _ = WindowDetector.isProcessTrusted(prompt: true)
         }
 
@@ -325,7 +325,7 @@ public final class CompositorDaemon {
                let p = pid_t(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 existingPID = p
             }
-            print("[HyprMac] Another instance of hyprmac daemon is already running (PID \(existingPID)). Exiting cleanly.")
+            HyprLog.info(.daemon, "Another instance of hyprmac daemon is already running (PID \(existingPID)). Exiting cleanly.")
             exit(0)
         }
         let currentPID = getpid()
@@ -338,13 +338,13 @@ public final class CompositorDaemon {
         self.lockFd = lockFd
 
         if let path = configPath {
-            print("[HyprMac] Loading user configuration from: \(path)")
+            HyprLog.info(.daemon, "Loading user configuration from: \(path)")
             self.config = ConfigParser.parseFile(atPath: path)
         } else if FileManager.default.fileExists(atPath: Self.defaultHyprConf) {
-            print("[HyprMac] Found local dotfile: \(Self.defaultHyprConf)")
+            HyprLog.info(.daemon, "Found local dotfile: \(Self.defaultHyprConf)")
             self.config = ConfigParser.parseFile(atPath: Self.defaultHyprConf)
         } else {
-            print("[HyprMac] No custom config found. Running with default desktop profile.")
+            HyprLog.info(.daemon, "No custom config found. Running with default desktop profile.")
             self.config = HyprConfig.defaultDesktop
         }
 
@@ -800,10 +800,10 @@ public final class CompositorDaemon {
                     guard let self = self else { return }
                     let confPath = self.configPath ?? Self.defaultHyprConf
                     guard FileManager.default.fileExists(atPath: confPath) else {
-                        print("[HyprMac] Config file not found at \(confPath)")
+                        HyprLog.error(.daemon, "Config file not found at \(confPath)")
                         return
                     }
-                    print("[HyprMac] Hot-reloading configuration from \(confPath)...")
+                    HyprLog.info(.daemon, "Hot-reloading configuration from \(confPath)...")
                     let newConfig = ConfigParser.parseFile(atPath: confPath)
                     self.config = newConfig
                     self.stateStore.resetEvaluatedRules()
@@ -829,7 +829,7 @@ public final class CompositorDaemon {
                     )
                     self.keyManager.register(bindings: newConfig.bindings)
                     _ = self.keyManager.restartTap()
-                    print("[HyprMac] Successfully reloaded \(newConfig.bindings.count) bindings from \(confPath)")
+                    HyprLog.info(.daemon, "Successfully reloaded \(newConfig.bindings.count) bindings from \(confPath)")
                 }
             }
         }
@@ -866,7 +866,7 @@ public final class CompositorDaemon {
                     managedFrames: self.workspaceManager.currentFramesAll(),
                     config: newConfig
                 )
-                print("[HyprMac] Dynamic theme & border colors reloaded from \(confPath)")
+                HyprLog.info(.daemon, "Dynamic theme & border colors reloaded from \(confPath)")
             }
         }
         watcher.start()
@@ -2014,16 +2014,16 @@ public final class CompositorDaemon {
     private func setupHyprCtlSocket() {
         do {
             try HyprCtlServer.shared.start(handler: HyprCtlCommands.liveHandler)
-            print("[HyprMac] hyprctl socket listening at \(HyprCtlSocket.defaultPath)")
+            HyprLog.info(.ipc, "socket listening at \(HyprCtlSocket.defaultPath)")
         } catch {
-            print("[HyprMac] hyprctl socket unavailable: \(error)")
+            HyprLog.error(.ipc, "socket unavailable: \(error)")
         }
     }
 
     // MARK: - Graceful Shutdown
 
     private func cleanupAndExit() {
-        print("\n[HyprMac] Gracefully shutting down...")
+        HyprLog.info(.daemon, "Gracefully shutting down...")
         HyprCtlServer.shared.stop()
                 ClientDecorationLoader.shared.stop()
                 WallpaperWatcher.shared.stop()
@@ -2069,7 +2069,7 @@ public final class CompositorDaemon {
                     close(self.lockFd)
                     self.lockFd = -1
                 }
-                print("[HyprMac] Restoring stock macOS Aqua desktop...")
+                HyprLog.info(.daemon, "Restoring stock macOS Aqua desktop...")
                 let allScreens = HiddenWindowPlacement.allCGScreens()
                 for wid in self.workspaceManager.windowOrder {
                     if let bounds = WindowDetector.shared.getWindowBounds(windowID: wid),
@@ -2080,7 +2080,7 @@ public final class CompositorDaemon {
                 _ = try? HyprServerBridge.shared.setMenuBarSuppression(suppress: false)
                 _ = SkyLightBridge.shared.setMenuBarSuppressed(false)
                 _ = SessionManager.shared.switchTo(mode: .aqua)
-                print("[HyprMac] Restored. Goodbye!")
+                HyprLog.info(.daemon, "Restored. Goodbye!")
         exit(0)
     }
 }

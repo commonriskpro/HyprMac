@@ -335,7 +335,7 @@ public final class SessionManager: @unchecked Sendable {
             let data = try encoder.encode(state)
             try data.write(to: fileURL, options: [.atomic])
         } catch {
-            print("[-] SessionManager: Failed to write session state to \(expanded): \(error)")
+            HyprLog.error(.session, "Failed to write session state to \(expanded): \(error)")
             fileSaved = false
         }
 

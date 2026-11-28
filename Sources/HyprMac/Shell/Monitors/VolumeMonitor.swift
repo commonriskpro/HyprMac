@@ -78,7 +78,7 @@ public enum VolumeMonitor {
     public static func currentVolume() -> Int {
         let defaultOutputDeviceID = defaultOutputDeviceID()
         guard defaultOutputDeviceID != 0 else {
-            fputs("VolumeMonitor: default output device ID is 0\n", stderr)
+            HyprLog.error(.volume, "default output device ID is 0")
             return 0
         }
 
@@ -99,7 +99,7 @@ public enum VolumeMonitor {
             &volume
         )
         guard volStatus == noErr else {
-            fputs("VolumeMonitor: failed to get volume for device \(defaultOutputDeviceID), status: \(volStatus)\n", stderr)
+            HyprLog.error(.volume, "failed to get volume for device \(defaultOutputDeviceID), status: \(volStatus)")
             return 0
         }
 
@@ -296,16 +296,16 @@ public enum VolumeMonitor {
                             NotificationCenter.default.post(name: didChangeNotification, object: nil)
                         }
                     } else {
-                        fputs("VolumeMonitor: SwitchAudioSource failed with exit code \(proc.terminationStatus)\n", stderr)
+                        HyprLog.error(.volume, "SwitchAudioSource failed with exit code \(proc.terminationStatus)")
                     }
                 }
                 do {
                     try process.run()
                 } catch {
-                    fputs("VolumeMonitor: failed to run SwitchAudioSource: \(error)\n", stderr)
+                    HyprLog.error(.volume, "failed to run SwitchAudioSource: \(error)")
                 }
             } else {
-                fputs("VolumeMonitor: CoreAudio setOutputDevice failed (default: \(defaultStatus), system: \(systemStatus))\n", stderr)
+                HyprLog.error(.volume, "CoreAudio setOutputDevice failed (default: \(defaultStatus), system: \(systemStatus))")
             }
         } else {
             DispatchQueue.main.async {

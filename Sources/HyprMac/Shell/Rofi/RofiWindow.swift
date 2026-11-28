@@ -1001,7 +1001,7 @@ public final class RofiWindow: NSPanel, NSTextFieldDelegate {
         config.activates = true
         NSWorkspace.shared.openApplication(at: item.bundleURL, configuration: config) { _, error in
             if let error = error {
-                print("[-] Failed to launch " + item.name + ": " + error.localizedDescription)
+                HyprLog.error(.launcher, "Failed to launch " + item.name + ": " + error.localizedDescription)
             }
         }
         dismiss()
