@@ -317,7 +317,7 @@ public final class MusicMonitor: NSObject {
 
     private typealias MRMediaRemoteSendCommandFn = @convention(c) (Int32, AnyObject?) -> DarwinBoolean
 
-    private nonisolated(unsafe) static let mediaRemoteSendCommand: MRMediaRemoteSendCommandFn? = {
+    private nonisolated static let mediaRemoteSendCommand: MRMediaRemoteSendCommandFn? = {
         guard let handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY) else {
             return nil
         }

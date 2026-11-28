@@ -16,3 +16,4 @@ __pycache__/
 *.pyc
 memes/
 generar_memes.py
+hs_err_pid*.log
