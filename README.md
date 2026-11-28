@@ -202,6 +202,30 @@ hyprmac probe
 hyprmac tile
 ```
 
+### Scripting with `hyprctl`
+
+The daemon listens on a per-user Unix socket (`~/Library/Caches/hyprmac/.socket.sock`, override with `HYPRMAC_SOCKET`) and speaks the Hyprland request format, so `hyprctl`-style scripts work:
+
+```bash
+# Run any dispatcher from hyprland.conf
+hyprmac hyprctl dispatch workspace 3
+hyprmac dispatch movetoworkspace 2        # shorthand
+
+# Query state (add -j for JSON)
+hyprmac hyprctl -j clients
+hyprmac hyprctl activewindow
+hyprmac hyprctl -j workspaces
+hyprmac hyprctl -j monitors
+
+# Several requests in one round trip
+hyprmac hyprctl --batch "dispatch workspace 2; dispatch exec open -a Safari"
+
+# Reload hyprland.conf
+hyprmac hyprctl reload
+```
+
+Symlinking the binary as `hyprctl` makes it behave as `hyprctl` directly. Only processes running as your user can connect.
+
 ---
 
 ## Building from Source (Developers)

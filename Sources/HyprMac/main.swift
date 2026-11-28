@@ -32,9 +32,52 @@ func printUsage() {
       launcher [query] Launch the native Rofi application launcher (alias: rofi)
       powermenu        Launch the native Wlogout fullscreen power menu (alias: wlogout)
       wallpaper [query] Launch the native Wallpaper Gallery & selector (alias: gallery)
+      hyprctl [-j] <request> Query or control the running daemon (clients, activewindow, workspaces,
+                  activeworkspace, monitors, version, reload, dispatch <dispatcher> [args])
+      dispatch <dispatcher> [args] Shorthand for `hyprctl dispatch`
       help        Show this help message
     """
     print(help)
+}
+
+/// Sends a hyprctl request to the running daemon and prints the reply.
+func runHyprCtl(args: [String]) -> Never {
+    var json = false
+    var batch = false
+    var words: [String] = []
+    for arg in args {
+        if words.isEmpty, arg == "-j" {
+            json = true
+        } else if words.isEmpty, arg == "--batch" {
+            batch = true
+        } else {
+            words.append(arg)
+        }
+    }
+    guard !words.isEmpty else {
+        print("[-] Usage: hyprmac hyprctl [-j] <\(HyprCtlCommands.supportedCommands.joined(separator: "|"))> [args]")
+        exit(2)
+    }
+
+    let body = words.joined(separator: " ")
+    let payload: String
+    if batch {
+        let commands = body.split(separator: ";").map {
+            (json ? "j/" : "") + $0.trimmingCharacters(in: .whitespaces)
+        }
+        payload = "[[BATCH]]" + commands.joined(separator: ";")
+    } else {
+        payload = (json ? "j/" : "") + body
+    }
+
+    do {
+        let reply = try HyprCtlClient.send(payload)
+        print(reply)
+        exit(reply == "unknown request" || reply.hasPrefix("Invalid dispatcher") ? 1 : 0)
+    } catch {
+        FileHandle.standardError.write(Data("[-] \(error)\n".utf8))
+        exit(1)
+    }
 }
 
 func parseWindowID(_ str: String) -> UInt32? {
@@ -521,6 +564,11 @@ MainActor.assumeIsolated {
     _ = CGSetLocalEventsSuppressionInterval(0.0)
     SkyLightBridge.shared.setLocalEventsSuppressionInterval(0.0)
 
+    // Invoked through a `hyprctl` symlink: behave like hyprctl.
+    if (CommandLine.arguments.first.map { ($0 as NSString).lastPathComponent }) == "hyprctl" {
+        runHyprCtl(args: Array(CommandLine.arguments.dropFirst()))
+    }
+
     let args = CommandLine.arguments.dropFirst()
     let command = args.first ?? "help"
 
@@ -570,6 +618,10 @@ MainActor.assumeIsolated {
     case "test-watcher":
         print("[+] HyprMac WallpaperWatcher Tests have moved to 'swift test'.")
         exit(0)
+    case "hyprctl":
+        runHyprCtl(args: Array(args.dropFirst()))
+    case "dispatch":
+        runHyprCtl(args: Array(args))
     case "help", "--help", "-h":
         printUsage()
     default:

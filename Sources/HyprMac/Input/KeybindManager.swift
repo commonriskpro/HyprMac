@@ -479,6 +479,18 @@ public final class KeybindManager: @unchecked Sendable {
         }
     }
 
+    /// Dispatcher names accepted by `dispatch(binding:pointerContext:)`. Keep in sync with its switch.
+    public static let supportedDispatchers: Set<String> = [
+        "exec", "killactive", "close_window", "minimize", "minimizeactive",
+        "workspace", "switch_to_last_workspace", "movefocus", "swapwindow", "move_node",
+        "togglefloating", "toggle_window_floating",
+        "fullscreen", "toggle_fullscreen", "toggle_fullscreen_within_gaps",
+        "togglespecialworkspace", "toggle_special_workspace", "layoutmsg", "focusmonitor",
+        "movewindow", "movetoworkspacesilent", "movetoworkspace", "move_window_to_workspace",
+        "togglesplit", "toggle_orientation", "resize_window_grow", "resize_window_shrink",
+        "reload_config", "reload", "exit", "save_and_exit"
+    ]
+
     private static func usesPointerContext(_ dispatcher: String) -> Bool {
         switch dispatcher.lowercased() {
         case "workspace", "switch_to_last_workspace", "focusmonitor",

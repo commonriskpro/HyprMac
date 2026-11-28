@@ -367,6 +367,7 @@ public final class CompositorDaemon {
         setupEnginesAndWorkspaces()
         setupBars()
         setupKeybinds()
+        setupHyprCtlSocket()
         setupWallpaperWatcher()
         setupSignalHandlers()
         restoreOrphanedParkedWindows()
@@ -2008,10 +2009,22 @@ public final class CompositorDaemon {
             abs(currentFrame.height - startFrame.height) > tolerance
     }
 
+    // MARK: - hyprctl IPC
+
+    private func setupHyprCtlSocket() {
+        do {
+            try HyprCtlServer.shared.start(handler: HyprCtlCommands.liveHandler)
+            print("[HyprMac] hyprctl socket listening at \(HyprCtlSocket.defaultPath)")
+        } catch {
+            print("[HyprMac] hyprctl socket unavailable: \(error)")
+        }
+    }
+
     // MARK: - Graceful Shutdown
 
     private func cleanupAndExit() {
         print("\n[HyprMac] Gracefully shutting down...")
+        HyprCtlServer.shared.stop()
                 ClientDecorationLoader.shared.stop()
                 WallpaperWatcher.shared.stop()
                 NotificationCenterManager.shared.stop()
